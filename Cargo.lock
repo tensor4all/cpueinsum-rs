@@ -175,7 +175,7 @@ dependencies = [
 
 [[package]]
 name = "cpueinsum"
-version = "0.13.1"
+version = "0.14.0"
 dependencies = [
  "num-complex",
  "rand",
@@ -199,7 +199,7 @@ dependencies = [
 
 [[package]]
 name = "cpueinsum-blas"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "blas-src",
  "cblas-sys",
@@ -1138,9 +1138,9 @@ dependencies = [
 
 [[package]]
 name = "strided-basic"
-version = "0.15.0"
+version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6ee5b76096b37b0cd304e6d3396a1959c58b1c17598fd1e72e62a453bb2ee312"
+checksum = "9b6585edb6444648dd714aa8bced2ad7f112e81c1aef99e442a591997b7f4c5c"
 dependencies = [
  "num-complex",
  "num-traits",
@@ -1152,9 +1152,9 @@ dependencies = [
 
 [[package]]
 name = "strided-perm"
-version = "0.15.0"
+version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aec11d5cb220ad867434863a6fae429d3c3522727f662445cfa3e0f8b5f82a33"
+checksum = "241880019ec477932528153a687ec37b029be240c9199a721e3d7fd080abb33b"
 dependencies = [
  "strided-view",
  "thiserror 1.0.69",
@@ -1164,9 +1164,9 @@ dependencies = [
 
 [[package]]
 name = "strided-traits"
-version = "0.7.2"
+version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "894ae73ede6508852f55968ea8bc4eaefd657c21c484e0ee41de59e69290b35d"
+checksum = "da2afbb710e563869bd82985e84bb2d214ffbd2f1d022b296c8cfd2438c6e67b"
 dependencies = [
  "num-complex",
  "num-traits",
@@ -1174,9 +1174,9 @@ dependencies = [
 
 [[package]]
 name = "strided-view"
-version = "0.8.1"
+version = "0.17.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4aed43695230aa8277516be44e94089a5ce711fd5444ec4df148e00ea3202da9"
+checksum = "50ed517d302b6068985284c8c4aafa9f6e9c7dea5779454690711dcd1b8c79d4"
 dependencies = [
  "num-complex",
  "num-traits",
@@ -1241,12 +1241,12 @@ dependencies = [
 [[package]]
 name = "t4a-cost"
 version = "0.1.0"
-source = "git+https://github.com/tensor4all/tcontract-rs.git?rev=ca44b476aaa7f017f59afb2807fa1fe0d4939a27#ca44b476aaa7f017f59afb2807fa1fe0d4939a27"
+source = "git+https://github.com/tensor4all/tcontract-rs.git?rev=f21adc4739c0332ebc35d73e8dba3e137130c525#f21adc4739c0332ebc35d73e8dba3e137130c525"
 
 [[package]]
 name = "t4a-desc"
 version = "0.1.0"
-source = "git+https://github.com/tensor4all/tcontract-rs.git?rev=ca44b476aaa7f017f59afb2807fa1fe0d4939a27#ca44b476aaa7f017f59afb2807fa1fe0d4939a27"
+source = "git+https://github.com/tensor4all/tcontract-rs.git?rev=f21adc4739c0332ebc35d73e8dba3e137130c525#f21adc4739c0332ebc35d73e8dba3e137130c525"
 
 [[package]]
 name = "t4a-gemm"
@@ -1396,15 +1396,17 @@ dependencies = [
 
 [[package]]
 name = "tcontract"
-version = "0.13.0"
-source = "git+https://github.com/tensor4all/tcontract-rs.git?rev=ca44b476aaa7f017f59afb2807fa1fe0d4939a27#ca44b476aaa7f017f59afb2807fa1fe0d4939a27"
+version = "0.15.0"
+source = "git+https://github.com/tensor4all/tcontract-rs.git?rev=f21adc4739c0332ebc35d73e8dba3e137130c525#f21adc4739c0332ebc35d73e8dba3e137130c525"
 dependencies = [
  "colmat",
  "num-complex",
  "num-traits",
+ "pulp",
  "strided-basic",
  "strided-view",
  "t4a-cost",
+ "t4a-desc",
  "tcontract-exec",
  "tcontract-kernel",
  "thiserror 1.0.69",
@@ -1415,7 +1417,7 @@ dependencies = [
 [[package]]
 name = "tcontract-capi"
 version = "0.1.1"
-source = "git+https://github.com/tensor4all/tcontract-rs.git?rev=ca44b476aaa7f017f59afb2807fa1fe0d4939a27#ca44b476aaa7f017f59afb2807fa1fe0d4939a27"
+source = "git+https://github.com/tensor4all/tcontract-rs.git?rev=f21adc4739c0332ebc35d73e8dba3e137130c525#f21adc4739c0332ebc35d73e8dba3e137130c525"
 dependencies = [
  "num-complex",
  "strided-view",
@@ -1426,8 +1428,8 @@ dependencies = [
 
 [[package]]
 name = "tcontract-exec"
-version = "0.13.0"
-source = "git+https://github.com/tensor4all/tcontract-rs.git?rev=ca44b476aaa7f017f59afb2807fa1fe0d4939a27#ca44b476aaa7f017f59afb2807fa1fe0d4939a27"
+version = "0.14.0"
+source = "git+https://github.com/tensor4all/tcontract-rs.git?rev=f21adc4739c0332ebc35d73e8dba3e137130c525#f21adc4739c0332ebc35d73e8dba3e137130c525"
 dependencies = [
  "colmat",
  "t4a-cost",
@@ -1437,8 +1439,8 @@ dependencies = [
 
 [[package]]
 name = "tcontract-kernel"
-version = "0.3.1"
-source = "git+https://github.com/tensor4all/tcontract-rs.git?rev=ca44b476aaa7f017f59afb2807fa1fe0d4939a27#ca44b476aaa7f017f59afb2807fa1fe0d4939a27"
+version = "0.14.0"
+source = "git+https://github.com/tensor4all/tcontract-rs.git?rev=f21adc4739c0332ebc35d73e8dba3e137130c525#f21adc4739c0332ebc35d73e8dba3e137130c525"
 dependencies = [
  "num-complex",
 ]
