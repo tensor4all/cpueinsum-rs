@@ -577,19 +577,62 @@ fn timed(reps: usize, prime_ms: u64, mut f: impl FnMut()) -> Vec<f64> {
 }
 
 /// Relative Frobenius error `||got - want|| / ||want||`.
+///
+/// Both norms are accumulated with a running scale, the way BLAS `nrm2` does, so
+/// no element is ever squared at its full magnitude: a long tensor chain
+/// legitimately reaches `1e246`, whose square exceeds `f64::MAX`. Squaring there
+/// made numerator and denominator `inf`, and the reported error `NaN`.
 fn rel_error<T: Elem>(got: &[T], want: &[T]) -> f64 {
-    let mut num = 0.0;
-    let mut den = 0.0;
+    let mut diff = ScaledNorm::default();
+    let mut reference = ScaledNorm::default();
     for (&g, &w) in got.iter().zip(want) {
-        let d = g.dist(w);
-        num += d * d;
-        let m = w.mag();
-        den += m * m;
+        diff.add(g.dist(w));
+        reference.add(w.mag());
     }
-    if den == 0.0 {
-        num.sqrt()
-    } else {
-        (num / den).sqrt()
+    if reference.scale == 0.0 {
+        // An all-zero reference has no relative scale: report the absolute error.
+        return diff.norm();
+    }
+    // The ratio of the two scaled norms, formed from the scales and the sums of
+    // squares rather than from the norms themselves, so it cannot overflow.
+    (diff.scale / reference.scale) * (diff.ssq / reference.ssq).sqrt()
+}
+
+/// A Euclidean norm kept as `scale * sqrt(ssq)`, where an added magnitude of at
+/// most `scale` contributes at most `1` to `ssq`. Neither field can overflow, so
+/// the norm is finite for every input whose true norm is finite.
+#[derive(Clone, Copy, Default)]
+struct ScaledNorm {
+    /// The largest magnitude added so far.
+    scale: f64,
+    /// The sum of `(x / scale)^2` over the magnitudes added so far.
+    ssq: f64,
+}
+
+impl ScaledNorm {
+    /// Fold one magnitude into the scale and the sum of squares.
+    fn add(&mut self, magnitude: f64) {
+        let a = magnitude.abs();
+        if a.is_nan() {
+            // NaN must propagate: a NaN element is not agreement.
+            self.scale = f64::NAN;
+            self.ssq = f64::NAN;
+        } else if a == 0.0 {
+            // Nothing to fold in; also the only way to keep `a / scale` defined
+            // for a first magnitude of zero.
+        } else if a > self.scale {
+            let ratio = self.scale / a;
+            self.ssq = 1.0 + self.ssq * ratio * ratio;
+            self.scale = a;
+        } else {
+            let ratio = a / self.scale;
+            self.ssq += ratio * ratio;
+        }
+    }
+
+    /// The norm this accumulator describes.
+    fn norm(self) -> f64 {
+        self.scale * self.ssq.sqrt()
     }
 }
 
