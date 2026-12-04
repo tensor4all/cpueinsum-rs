@@ -175,7 +175,7 @@ dependencies = [
 
 [[package]]
 name = "cpueinsum"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "num-complex",
  "rand",
@@ -199,7 +199,7 @@ dependencies = [
 
 [[package]]
 name = "cpueinsum-blas"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "blas-src",
  "cblas-sys",
@@ -464,7 +464,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1020,7 +1020,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1241,12 +1241,12 @@ dependencies = [
 [[package]]
 name = "t4a-cost"
 version = "0.1.0"
-source = "git+https://github.com/tensor4all/tcontract-rs.git?rev=f21adc4739c0332ebc35d73e8dba3e137130c525#f21adc4739c0332ebc35d73e8dba3e137130c525"
+source = "git+https://github.com/tensor4all/tcontract-rs.git?rev=0e3c8edfa9d15e7adf42f5d2aea05ab79903de8f#0e3c8edfa9d15e7adf42f5d2aea05ab79903de8f"
 
 [[package]]
 name = "t4a-desc"
 version = "0.1.0"
-source = "git+https://github.com/tensor4all/tcontract-rs.git?rev=f21adc4739c0332ebc35d73e8dba3e137130c525#f21adc4739c0332ebc35d73e8dba3e137130c525"
+source = "git+https://github.com/tensor4all/tcontract-rs.git?rev=0e3c8edfa9d15e7adf42f5d2aea05ab79903de8f#0e3c8edfa9d15e7adf42f5d2aea05ab79903de8f"
 
 [[package]]
 name = "t4a-gemm"
@@ -1396,8 +1396,8 @@ dependencies = [
 
 [[package]]
 name = "tcontract"
-version = "0.15.0"
-source = "git+https://github.com/tensor4all/tcontract-rs.git?rev=f21adc4739c0332ebc35d73e8dba3e137130c525#f21adc4739c0332ebc35d73e8dba3e137130c525"
+version = "0.17.0"
+source = "git+https://github.com/tensor4all/tcontract-rs.git?rev=0e3c8edfa9d15e7adf42f5d2aea05ab79903de8f#0e3c8edfa9d15e7adf42f5d2aea05ab79903de8f"
 dependencies = [
  "colmat",
  "num-complex",
@@ -1417,7 +1417,7 @@ dependencies = [
 [[package]]
 name = "tcontract-capi"
 version = "0.1.1"
-source = "git+https://github.com/tensor4all/tcontract-rs.git?rev=f21adc4739c0332ebc35d73e8dba3e137130c525#f21adc4739c0332ebc35d73e8dba3e137130c525"
+source = "git+https://github.com/tensor4all/tcontract-rs.git?rev=0e3c8edfa9d15e7adf42f5d2aea05ab79903de8f#0e3c8edfa9d15e7adf42f5d2aea05ab79903de8f"
 dependencies = [
  "num-complex",
  "strided-view",
@@ -1429,7 +1429,7 @@ dependencies = [
 [[package]]
 name = "tcontract-exec"
 version = "0.14.0"
-source = "git+https://github.com/tensor4all/tcontract-rs.git?rev=f21adc4739c0332ebc35d73e8dba3e137130c525#f21adc4739c0332ebc35d73e8dba3e137130c525"
+source = "git+https://github.com/tensor4all/tcontract-rs.git?rev=0e3c8edfa9d15e7adf42f5d2aea05ab79903de8f#0e3c8edfa9d15e7adf42f5d2aea05ab79903de8f"
 dependencies = [
  "colmat",
  "t4a-cost",
@@ -1439,8 +1439,8 @@ dependencies = [
 
 [[package]]
 name = "tcontract-kernel"
-version = "0.14.0"
-source = "git+https://github.com/tensor4all/tcontract-rs.git?rev=f21adc4739c0332ebc35d73e8dba3e137130c525#f21adc4739c0332ebc35d73e8dba3e137130c525"
+version = "0.15.0"
+source = "git+https://github.com/tensor4all/tcontract-rs.git?rev=0e3c8edfa9d15e7adf42f5d2aea05ab79903de8f#0e3c8edfa9d15e7adf42f5d2aea05ab79903de8f"
 dependencies = [
  "num-complex",
 ]
@@ -1662,7 +1662,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
