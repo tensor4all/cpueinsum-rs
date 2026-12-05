@@ -38,7 +38,7 @@ threadteam = "0.6.0"
 # four through its own defaults, while -capi/-bench/-replay ask for `dtype-all`
 # explicitly (one shared spelling of cpueinsum's full set) so this off default
 # takes nothing away from them.
-cpueinsum = { version = "0.16.0", path = "crates/cpueinsum", default-features = false }
+cpueinsum = { version = "0.17.0", path = "crates/cpueinsum", default-features = false }
 # CBLAS declarations only; a provider is linked by the final binary
 # (blas-src, or any crate that links a CBLAS library).
 cblas-sys = "0.1"

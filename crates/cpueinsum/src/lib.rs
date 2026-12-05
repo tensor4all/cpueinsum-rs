@@ -37,10 +37,10 @@
 #![warn(missing_docs)]
 #![warn(missing_debug_implementations)]
 
-// The `dtype-*` features select the kernel families tcontract compiles. With
-// none of them the crate still builds, but every contraction fails at execution
-// ("the default family menu is unavailable"); refuse that graph at build time
-// and name the features to enable.
+// The `dtype-*` features select the kernel families tcontract compiles. Before
+// this guard, a graph with none of them still built but every contraction
+// failed at execution ("the default family menu is unavailable"); refuse that
+// graph at build time and name the features to enable.
 #[cfg(not(any(
     feature = "dtype-f64",
     feature = "dtype-f32",
@@ -48,9 +48,11 @@
     feature = "dtype-c32"
 )))]
 compile_error!(
-    "cpueinsum needs at least one `dtype-*` feature: enable one or more of \
-     `dtype-f64`, `dtype-f32`, `dtype-c64`, `dtype-c32` (the `dtype-all` \
-     feature enables all four; they are on by default)"
+    "cpueinsum has no `dtype-*` kernel family: enable one or more of \
+     `dtype-f64`, `dtype-f32`, `dtype-c64`, `dtype-c32` on the crate you build \
+     (the `dtype-all` feature enables all four; they are on by default). If you \
+     build `cpueinsum` through a forwarding crate such as `cpueinsum-blas`, \
+     enable the feature there."
 );
 
 /// The crate version, as this crate's `Cargo.toml` declares it.

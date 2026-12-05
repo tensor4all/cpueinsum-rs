@@ -107,14 +107,16 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libopenblas-dev
       - run: cargo test --release --workspace
 
-  # `--workspace` unifies the four `dtype-*` features back on across
-  # `-capi`/`-bench`/`-replay` (resolver = "2"), so the trim in
-  # `cpueinsum-blas` is invisible to every other job: a regression of #101/#102
-  # would pass silently. This is the guard (#104): build each crate with one
-  # dtype, assert from `cargo tree -e features` that only that family was
-  # selected, and run the f64-only backend suite (its dtype-specific reference
-  # tests are feature-gated). One ubuntu job: an apt install of the system
-  # OpenBLAS for the test link, then two debug builds per dtype. The tcontract
+  # `--workspace` builds every member, and `-capi`/`-bench`/`-replay` ask for
+  # `dtype-all` (resolver = "2"), so the trim in `cpueinsum-blas` is invisible
+  # to every other job: a regression of #101/#102 would pass silently. This is
+  # the guard (#104): a scratch consumer *outside* the workspace asks for one
+  # dtype only (the isolated resolution a downstream user gets), then
+  # `cargo tree -e features` must show that `cpueinsum` and `tcontract` select
+  # that family and nothing else. The consumer build and the f64-only backend
+  # suite then compile and run the trimmed graph; its dtype-specific reference
+  # tests are feature-gated. One ubuntu job: an apt install of the system
+  # OpenBLAS for the test link, then one debug build per dtype. The tcontract
   # stack dominates on a cold cache (minutes, not the test lane's ten-plus) and
   # the rust-cache shares its dependency artifacts with the other jobs.
   # `CONTRIBUTING.md` names the same commands for a local run.
@@ -123,6 +125,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.event_name == 'push' || github.event_name == 'schedule' }}
@@ -131,20 +135,42 @@ jobs:
       - name: One dtype family trims cpueinsum and tcontract
         run: |
           set -euo pipefail
+          # A scratch consumer, not a workspace member: only its own dependency
+          # requests are resolution roots, so `-capi`/`-bench`/`-replay` cannot
+          # unify the other three families back on. It depends on
+          # `cpueinsum-blas` only, so the `cpueinsum` and `tcontract` features
+          # it sees are the ones `cpueinsum-blas` actually forwards.
+          scratch=$(mktemp -d)
+          trap 'rm -rf "$scratch"' EXIT
           for dtype in dtype-f64 dtype-c64; do
-            cargo build -p cpueinsum --no-default-features --features "$dtype"
-            cargo build -p cpueinsum-blas --no-default-features --features "$dtype"
-            selected=$(cargo tree -e features -i cpueinsum -p cpueinsum-blas \
-              --no-default-features --features "$dtype" |
-              sed -n 's/.*cpueinsum feature "\(dtype-[^"]*\)".*/\1/p' | sort -u | tr '\n' ' ')
-            echo "$dtype selects: ${selected:-<none>}"
-            if [ "$selected" != "$dtype " ]; then
-              echo "::error::$dtype build selects '${selected:-<none>}', expected only '$dtype'"
-              exit 1
-            fi
+            dir="$scratch/$dtype"
+            mkdir -p "$dir/src"
+            : > "$dir/src/lib.rs"
+            cat > "$dir/Cargo.toml" <<EOF
+          [package]
+          name = "trim-check"
+          version = "0.0.0"
+          edition = "2021"
+
+          [dependencies]
+          cpueinsum-blas = { path = "$PWD/crates/cpueinsum-blas", default-features = false, features = ["$dtype"] }
+          EOF
+            cargo build --manifest-path "$dir/Cargo.toml" --target-dir "$PWD/target"
+            for crate in cpueinsum tcontract; do
+              selected=$(cargo tree --manifest-path "$dir/Cargo.toml" \
+                -e features -i "$crate" |
+                sed -n 's/.*feature "\(dtype-[^"]*\)".*/\1/p' | sort -u | tr '\n' ' ')
+              echo "$dtype: $crate selects ${selected:-<none>}"
+              if [ "$selected" != "$dtype " ]; then
+                echo "::error::$dtype selects '${selected:-<none>}' for $crate, expected only '$dtype'"
+                exit 1
+              fi
+            done
           done
       - name: The f64-only backend still runs its suite
-        run: cargo test -p cpueinsum-blas --no-default-features --features dtype-f64
+        run: cargo test --profile ci -p cpueinsum-blas --no-default-features --features dtype-f64
+      - name: Clippy the f64-only backend
+        run: cargo clippy -p cpueinsum-blas --no-default-features --features dtype-f64 --all-targets -- -D warnings
 
   # The allocation gates catch allocation regressions only. The overhead smoke
   # is a second, cheap layer (#23 comment): ratios measured in one run, never

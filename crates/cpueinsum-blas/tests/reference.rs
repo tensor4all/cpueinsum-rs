@@ -309,8 +309,13 @@ fn random_einsums() {
         let refs: Vec<&[i64]> = inputs.iter().map(Vec::as_slice).collect();
         let ext = |l: i64| extents[l as usize];
         let seed = rng.gen::<u64>();
-        // A trimmed graph has no c64 family, so keep every case f64 there.
-        let complex = cfg!(feature = "dtype-c64") && case % 3 == 0;
+        // A trimmed graph has no c64 family. Keep the complex third of the
+        // cases out of that lane, but consume the same RNG draws first so the
+        // real cases it does run are the ones the full graph runs.
+        let complex = case % 3 == 0;
+        if complex && !cfg!(feature = "dtype-c64") {
+            continue;
+        }
         let result = std::panic::catch_unwind(|| {
             let mut r = ChaCha8Rng::seed_from_u64(seed);
             if complex {
@@ -334,6 +339,7 @@ fn spec(dims: &[usize], strides: &[isize]) -> OperandSpec {
 
 /// D[i,j] = sum_k A[i,k] B[k,j] with these layouts and conjugations, run on
 /// the backend directly; returns which operands were packed.
+#[cfg(feature = "dtype-c64")]
 fn direct(
     a: (&[usize], &[isize], bool),
     b: (&[usize], &[isize], bool),
@@ -409,6 +415,7 @@ fn direct(
 }
 
 #[test]
+#[cfg(feature = "dtype-c64")]
 fn in_place_transposed_and_packed_operands() {
     let mm = (&[0i64, 2][..], &[2i64, 1][..], &[0i64, 1][..]);
     let (m, n, k) = (5usize, 6usize, 7usize);

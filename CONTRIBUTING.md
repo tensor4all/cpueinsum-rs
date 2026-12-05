@@ -14,8 +14,9 @@ This file only records what is specific to `cpueinsum-rs`:
   (`rust-version.workspace = true`). The `msrv` job builds `cargo build --profile ci --workspace --all-targets` on `1.89.0`; every
   other Rust job uses `stable`.
 - **Feature combinations CI builds**: the `dtype-*` family. Every workspace-wide lane builds the default set (all
-  four), and a `trim` job builds `cpueinsum` and `cpueinsum-blas` with `--no-default-features --features dtype-f64`
-  and `--features dtype-c64` and asserts from `cargo tree -e features` that only the requested family is selected;
+  four), and a `trim` job builds a scratch consumer outside the workspace that depends on `cpueinsum-blas` only
+  with `--no-default-features --features dtype-f64` and with `dtype-c64`, then asserts from
+  `cargo tree -e features` that both `cpueinsum` and `tcontract` select only the requested family;
   the lanes otherwise differ by profile and operating system: `cargo test --profile ci --workspace`
   (`[profile.ci]`, which inherits `test`, so `debug-assertions` stay on) and `cargo test --release --workspace` on
   Linux. `cpueinsum-blas`'s tests link a provider: the system OpenBLAS on Linux
@@ -32,16 +33,20 @@ This file only records what is specific to `cpueinsum-rs`:
   ```
 
   The trimmed graph is cheap to check locally (the build and tree need no provider; the test
-  uses the OpenBLAS installed above):
+  uses the OpenBLAS installed above). A scratch consumer outside this workspace is what CI uses, because the
+  other members request `dtype-all` and would otherwise mask the trim:
 
   ```sh
   cargo build -p cpueinsum --no-default-features --features dtype-f64
   cargo build -p cpueinsum-blas --no-default-features --features dtype-f64
   cargo tree -e features -i cpueinsum -p cpueinsum-blas --no-default-features --features dtype-f64
-  cargo test -p cpueinsum-blas --no-default-features --features dtype-f64
+  cargo test --profile ci -p cpueinsum-blas --no-default-features --features dtype-f64
+  cargo clippy -p cpueinsum-blas --no-default-features --features dtype-f64 --all-targets
   ```
 
-  The tree command must name `cpueinsum feature "dtype-f64"` and no other `dtype-*`.
+  The tree command must name `cpueinsum feature "dtype-f64"` and no other `dtype-*`; the CI job additionally
+  checks `tcontract` from a scratch consumer that depends on `cpueinsum-blas` only (see `.github/workflows/ci.yml`,
+  `trim`).
 
   The install is the step people forget: `cpueinsum-blas`'s dev-dependencies link the system OpenBLAS through
   `openblas-src`'s `system` feature, and without it the workspace test fails with
