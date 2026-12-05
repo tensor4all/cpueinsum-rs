@@ -33,9 +33,12 @@ is tensor4all/tcontract-rs#62.
   against operand slices at execution and dimensions at planning; fresh output
   is never represented by initialized references before completion.
 - tcontract, tcontract-exec, threadteam, strided-basic and strided-view are
-  crates.io version requirements (0.9.0, 0.9.0, 0.2.0, 0.9.0, 0.7.0). The private
+  crates.io version requirements (0.19.0, 0.15.0, 0.6.0, 0.18.0, 0.18.0;
+  tcontract-kernel resolves to 0.17.0). `tcontract` is taken with
+  `default-features = false` and the `dtype-*` features are forwarded by
+  `cpueinsum` and `cpueinsum-blas` (default-on). The private
   `tcontract-capi` is a git dependency on the tcontract-rs commit that released
-  tcontract 0.9.0, and the `[patch."https://github.com/tensor4all/tcontract-rs.git"]`
+  tcontract 0.19.0 (tag v0.19.0), and the `[patch."https://github.com/tensor4all/tcontract-rs.git"]`
   block points that repository's own crates at the registry releases, so each crate
   exists once in the graph (check with `cargo tree -d`). Bump the tcontract and
   strided requirements, and the capi rev, together.

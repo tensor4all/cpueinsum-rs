@@ -175,7 +175,7 @@ dependencies = [
 
 [[package]]
 name = "cpueinsum"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "num-complex",
  "rand",
@@ -199,7 +199,7 @@ dependencies = [
 
 [[package]]
 name = "cpueinsum-blas"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "blas-src",
  "cblas-sys",
@@ -464,7 +464,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1020,7 +1020,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1138,9 +1138,9 @@ dependencies = [
 
 [[package]]
 name = "strided-basic"
-version = "0.17.0"
+version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9b6585edb6444648dd714aa8bced2ad7f112e81c1aef99e442a591997b7f4c5c"
+checksum = "a6719a2b3596596506a9e99febd0ee69222ff2ed4379692d277580a7bbb621df"
 dependencies = [
  "num-complex",
  "num-traits",
@@ -1152,9 +1152,9 @@ dependencies = [
 
 [[package]]
 name = "strided-perm"
-version = "0.17.0"
+version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "241880019ec477932528153a687ec37b029be240c9199a721e3d7fd080abb33b"
+checksum = "00dd4a77043965b9fb55acf9b57d9b6e31774a07829c3ab13942a16e42fddf45"
 dependencies = [
  "strided-view",
  "thiserror 1.0.69",
@@ -1164,9 +1164,9 @@ dependencies = [
 
 [[package]]
 name = "strided-traits"
-version = "0.17.0"
+version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "da2afbb710e563869bd82985e84bb2d214ffbd2f1d022b296c8cfd2438c6e67b"
+checksum = "6af60bf671a48b2a2a4943de38b3de044ccaa777bf6b37a4a73561278fd6757b"
 dependencies = [
  "num-complex",
  "num-traits",
@@ -1174,9 +1174,9 @@ dependencies = [
 
 [[package]]
 name = "strided-view"
-version = "0.17.0"
+version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "50ed517d302b6068985284c8c4aafa9f6e9c7dea5779454690711dcd1b8c79d4"
+checksum = "63805e9db8975538f2acbd133a9b8d0045c58730fa481c34c0d6fccf35e7b334"
 dependencies = [
  "num-complex",
  "num-traits",
@@ -1241,12 +1241,14 @@ dependencies = [
 [[package]]
 name = "t4a-cost"
 version = "0.1.0"
-source = "git+https://github.com/tensor4all/tcontract-rs.git?rev=0e3c8edfa9d15e7adf42f5d2aea05ab79903de8f#0e3c8edfa9d15e7adf42f5d2aea05ab79903de8f"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "23ab959ae1e239250950f298b1b3634f799f37d64ea9956111b7d78e3d5146f0"
 
 [[package]]
 name = "t4a-desc"
 version = "0.1.0"
-source = "git+https://github.com/tensor4all/tcontract-rs.git?rev=0e3c8edfa9d15e7adf42f5d2aea05ab79903de8f#0e3c8edfa9d15e7adf42f5d2aea05ab79903de8f"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3faf22374528788c47e04804c102613a8f106758d54f410b3585bba065059cea"
 
 [[package]]
 name = "t4a-gemm"
@@ -1396,8 +1398,9 @@ dependencies = [
 
 [[package]]
 name = "tcontract"
-version = "0.17.0"
-source = "git+https://github.com/tensor4all/tcontract-rs.git?rev=0e3c8edfa9d15e7adf42f5d2aea05ab79903de8f#0e3c8edfa9d15e7adf42f5d2aea05ab79903de8f"
+version = "0.19.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dce3619fcfd60c219518b2cbaef26d57e47715786d7703f53c71a065b67d8352"
 dependencies = [
  "colmat",
  "num-complex",
@@ -1417,19 +1420,21 @@ dependencies = [
 [[package]]
 name = "tcontract-capi"
 version = "0.1.1"
-source = "git+https://github.com/tensor4all/tcontract-rs.git?rev=0e3c8edfa9d15e7adf42f5d2aea05ab79903de8f#0e3c8edfa9d15e7adf42f5d2aea05ab79903de8f"
+source = "git+https://github.com/tensor4all/tcontract-rs.git?rev=0f6a63cb6f06#0f6a63cb6f064031723cf604efb429e484a3fac6"
 dependencies = [
  "num-complex",
  "strided-view",
  "tcontract",
  "tcontract-exec",
+ "tcontract-kernel",
  "threadteam",
 ]
 
 [[package]]
 name = "tcontract-exec"
-version = "0.14.0"
-source = "git+https://github.com/tensor4all/tcontract-rs.git?rev=0e3c8edfa9d15e7adf42f5d2aea05ab79903de8f#0e3c8edfa9d15e7adf42f5d2aea05ab79903de8f"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b012a81913286f9a615a46f800a25700444e51062d57e126cedc75465ba36d56"
 dependencies = [
  "colmat",
  "t4a-cost",
@@ -1439,8 +1444,9 @@ dependencies = [
 
 [[package]]
 name = "tcontract-kernel"
-version = "0.15.0"
-source = "git+https://github.com/tensor4all/tcontract-rs.git?rev=0e3c8edfa9d15e7adf42f5d2aea05ab79903de8f#0e3c8edfa9d15e7adf42f5d2aea05ab79903de8f"
+version = "0.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "159f26d53c07f60fc70ed050db2ce8a849a568a5909f169fa48d09b449227a9b"
 dependencies = [
  "num-complex",
 ]
@@ -1662,7 +1668,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
