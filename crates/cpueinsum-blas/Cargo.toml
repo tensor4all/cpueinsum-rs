@@ -1,6 +1,6 @@
 [package]
 name = "cpueinsum-blas"
-version = "0.15.0"
+version = "0.16.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -10,7 +10,7 @@ description = "A CBLAS step backend for cpueinsum: binary steps on the linked BL
 [dependencies]
 cblas-sys = { workspace = true }
 threadteam = { workspace = true }
-cpueinsum = { workspace = true }
+cpueinsum = { workspace = true, default-features = false }
 # The same tcontract cpueinsum re-exports, required directly at the release that
 # has the shared GEMM-axis fusion rule (`tcontract::api::fuse_axes`, tensor4all/tcontract-rs#148).
 tcontract = { workspace = true }
@@ -34,6 +34,14 @@ rand_chacha = { workspace = true }
 # Naming the typed execution refusal the N-ary route reports; the library itself
 # depends on cpueinsum, tcontract (the fusion rule) and the strided crates only.
 tcontract-exec = { workspace = true }
+
+[features]
+# Kernel families per dtype, forwarded to tcontract. Default = all four.
+default = ["dtype-f64", "dtype-f32", "dtype-c64", "dtype-c32"]
+dtype-f64 = ["cpueinsum/dtype-f64", "tcontract/dtype-f64"]
+dtype-f32 = ["cpueinsum/dtype-f32", "tcontract/dtype-f32"]
+dtype-c64 = ["cpueinsum/dtype-c64", "tcontract/dtype-c64"]
+dtype-c32 = ["cpueinsum/dtype-c32", "tcontract/dtype-c32"]
 
 [[bench]]
 name = "overhead_smoke"

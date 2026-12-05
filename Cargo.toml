@@ -16,23 +16,25 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/tensor4all/cpueinsum-rs"
 
 [workspace.dependencies]
-# The tcontract 0.17.0 stack (tcontract-exec 0.14.0, strided-basic 0.17,
-# threadteam 0.6). tcontract and tcontract-exec stay on the same git rev as
-# tcontract-capi: that crate is `publish = false`, so a registry tcontract would pull
-# tcontract-exec from the registry while the capi pulls it from git, and the two
-# copies make `Exec` two distinct types at the capi boundary.
-tcontract = { git = "https://github.com/tensor4all/tcontract-rs.git", rev = "0e3c8edfa9d15e7adf42f5d2aea05ab79903de8f", version = "0.17.0" }
-tcontract-exec = { git = "https://github.com/tensor4all/tcontract-rs.git", rev = "0e3c8edfa9d15e7adf42f5d2aea05ab79903de8f", version = "0.14.0" }
-# The grouped-GEMM job descriptor (tensor4all/tcontract-rs#209), on the same rev:
-# `GroupedPlan` takes its strided-run partition from `GemmBatch::runs` (#78).
-t4a-desc = { git = "https://github.com/tensor4all/tcontract-rs.git", rev = "0e3c8edfa9d15e7adf42f5d2aea05ab79903de8f", version = "0.1.0" }
-tcontract-capi = { git = "https://github.com/tensor4all/tcontract-rs.git", rev = "0e3c8edfa9d15e7adf42f5d2aea05ab79903de8f", version = "0.1.1" }
+# The tcontract 0.19.0 stack (tcontract-exec 0.15.0, tcontract-kernel 0.17.0,
+# strided 0.18, threadteam 0.6), from the registry. tcontract keeps its `dtype-*`
+# kernel families opt-in here; the crates that use it forward them.
+tcontract = { version = "0.19.0", default-features = false }
+tcontract-exec = "0.15.0"
+# The grouped-GEMM job descriptor (tensor4all/tcontract-rs#209): `GroupedPlan` takes
+# its strided-run partition from `GemmBatch::runs` (#78).
+t4a-desc = "0.1.0"
+# `publish = false`, so not on the registry: a git dependency on the commit tagged
+# v0.19.0 (the tcontract 0.19.0 release). The patch block below points that
+# repository's own crates at the registry releases, so each crate exists once in the
+# graph and `Exec` is one type at the capi boundary.
+tcontract-capi = { git = "https://github.com/tensor4all/tcontract-rs.git", rev = "0f6a63cb6f06", version = "0.1.1" }
 # One strided release train: the registry resolves one version of each crate, so
 # `StridedView` and `threadteam::Exec` stay single types across the graph.
-strided-basic = { version = "0.17.0", default-features = false }
-strided-view = "0.17.0"
+strided-basic = { version = "0.18.0", default-features = false }
+strided-view = "0.18.0"
 threadteam = "0.6.0"
-cpueinsum = { version = "0.15.0", path = "crates/cpueinsum" }
+cpueinsum = { version = "0.16.0", path = "crates/cpueinsum" }
 # CBLAS declarations only; a provider is linked by the final binary
 # (blas-src, or any crate that links a CBLAS library).
 cblas-sys = "0.1"
@@ -46,6 +48,13 @@ rand_chacha = "0.3"
 [workspace.lints.clippy]
 too_many_arguments = "allow"
 needless_range_loop = "allow"
+
+# Crates of tcontract-rs that tcontract-capi (git) depends on resolve to their
+# registry releases, not to the git checkout.
+[patch."https://github.com/tensor4all/tcontract-rs.git"]
+tcontract = "0.19.0"
+tcontract-exec = "0.15.0"
+tcontract-kernel = "0.17.0"
 
 [profile.dev]
 debug = 0
