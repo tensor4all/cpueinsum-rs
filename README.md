@@ -157,9 +157,15 @@ validation and before the arena grows or the first step runs.
 The default backend, `Tcontract`, takes no step, so `EinsumPlan<T>` runs exactly
 as without backends.
 
-Element types: `f32`, `f64`, `Complex<f32>`, `Complex<f64>`. Strides may be
-arbitrary, including negative; a label repeated within an input selects a
-diagonal.
+Element types: `f32`, `f64`, `Complex<f32>`, `Complex<f64>`, one `dtype-*`
+Cargo feature each (`dtype-f32`, `dtype-f64`, `dtype-c32`, `dtype-c64`).
+`dtype-all` is the four in one name and is the default, so a default build has
+every type. Compiling one out removes its kernel family from the tcontract
+backend: the type still exists and generic code still compiles, but a plan
+that needs it fails at execution with a selection error, so enable exactly the
+families you run. A graph with no `dtype-*` enabled is a build error. Strides
+may be arbitrary, including negative; a label repeated within an input selects
+a diagonal.
 
 ## 0.5 changes
 

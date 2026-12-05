@@ -1,6 +1,6 @@
 [package]
 name = "cpueinsum"
-version = "0.16.0"
+version = "0.17.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -20,7 +20,9 @@ t4a-desc = { workspace = true }
 
 [features]
 # Kernel families per dtype, forwarded to tcontract. Default = all four.
-default = ["dtype-f64", "dtype-f32", "dtype-c64", "dtype-c32"]
+default = ["dtype-all"]
+# The one spelling of the full set; the other workspace members ask for this.
+dtype-all = ["dtype-f64", "dtype-f32", "dtype-c64", "dtype-c32"]
 dtype-f64 = ["tcontract/dtype-f64"]
 dtype-f32 = ["tcontract/dtype-f32"]
 dtype-c64 = ["tcontract/dtype-c64"]
