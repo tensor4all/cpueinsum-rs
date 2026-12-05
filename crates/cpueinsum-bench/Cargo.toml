@@ -14,7 +14,7 @@ name = "cpueinsum-bench"
 path = "src/main.rs"
 
 [dependencies]
-cpueinsum = { workspace = true }
+cpueinsum = { workspace = true, features = ["dtype-f64", "dtype-f32", "dtype-c64", "dtype-c32"] }
 threadteam = { workspace = true }
 num-complex = { workspace = true }
 

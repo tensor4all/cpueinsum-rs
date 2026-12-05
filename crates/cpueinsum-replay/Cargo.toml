@@ -13,7 +13,7 @@ name = "cpueinsum-replay"
 path = "src/main.rs"
 
 [dependencies]
-cpueinsum = { workspace = true }
+cpueinsum = { workspace = true, features = ["dtype-f64", "dtype-f32", "dtype-c64", "dtype-c32"] }
 cpueinsum-blas = { path = "../cpueinsum-blas" }
 # The JSON reader of the sibling harness; the workspace carries no JSON crate.
 cpueinsum-bench = { path = "../cpueinsum-bench" }
