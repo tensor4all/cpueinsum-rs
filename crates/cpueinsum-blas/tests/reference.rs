@@ -10,7 +10,9 @@ use cpueinsum::strided_view::{StridedView, StridedViewMut};
 use cpueinsum::tcontract::api::{CSpec, DType, Labels, LayoutSpec, OperandSpec, Problem};
 use cpueinsum::{EinsumPlan, EinsumSpec, Exec, Scratch, StepBackend};
 use cpueinsum_blas::{Blas, BlasScalar};
-use num_complex::{Complex32, Complex64};
+#[cfg(feature = "dtype-c32")]
+use num_complex::Complex32;
+use num_complex::Complex64;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
@@ -168,17 +170,22 @@ fn products_f64() {
     products::<f64>(1, 1e-12);
 }
 
+// Each real/complex family is only exercised when its kernel family is
+// compiled in; the f64-only graph would otherwise fail these at execution.
 #[test]
+#[cfg(feature = "dtype-f32")]
 fn products_f32() {
     products::<f32>(2, 1e-4);
 }
 
 #[test]
+#[cfg(feature = "dtype-c64")]
 fn products_complex64() {
     products::<Complex64>(3, 1e-12);
 }
 
 #[test]
+#[cfg(feature = "dtype-c32")]
 fn products_complex32() {
     products::<Complex32>(4, 1e-4);
 }
@@ -302,7 +309,8 @@ fn random_einsums() {
         let refs: Vec<&[i64]> = inputs.iter().map(Vec::as_slice).collect();
         let ext = |l: i64| extents[l as usize];
         let seed = rng.gen::<u64>();
-        let complex = case % 3 == 0;
+        // A trimmed graph has no c64 family, so keep every case f64 there.
+        let complex = cfg!(feature = "dtype-c64") && case % 3 == 0;
         let result = std::panic::catch_unwind(|| {
             let mut r = ChaCha8Rng::seed_from_u64(seed);
             if complex {
@@ -504,6 +512,7 @@ fn execution_checks_bounds() {
 /// Thin `Complex64` products, in the `zgemv` rows and one row count above the
 /// reroute, over the shapes of #67; each still matches the naive sum.
 #[test]
+#[cfg(feature = "dtype-c64")]
 fn thin_complex64_products() {
     let mut rng = ChaCha8Rng::seed_from_u64(67);
     for (m, k, n) in [

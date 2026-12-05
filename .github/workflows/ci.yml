@@ -107,6 +107,45 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libopenblas-dev
       - run: cargo test --release --workspace
 
+  # `--workspace` unifies the four `dtype-*` features back on across
+  # `-capi`/`-bench`/`-replay` (resolver = "2"), so the trim in
+  # `cpueinsum-blas` is invisible to every other job: a regression of #101/#102
+  # would pass silently. This is the guard (#104): build each crate with one
+  # dtype, assert from `cargo tree -e features` that only that family was
+  # selected, and run the f64-only backend suite (its dtype-specific reference
+  # tests are feature-gated). One ubuntu job: an apt install of the system
+  # OpenBLAS for the test link, then two debug builds per dtype. The tcontract
+  # stack dominates on a cold cache (minutes, not the test lane's ten-plus) and
+  # the rust-cache shares its dependency artifacts with the other jobs.
+  # `CONTRIBUTING.md` names the same commands for a local run.
+  trim:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.event_name == 'push' || github.event_name == 'schedule' }}
+      - name: System BLAS
+        run: sudo apt-get update && sudo apt-get install -y libopenblas-dev
+      - name: One dtype family trims cpueinsum and tcontract
+        run: |
+          set -euo pipefail
+          for dtype in dtype-f64 dtype-c64; do
+            cargo build -p cpueinsum --no-default-features --features "$dtype"
+            cargo build -p cpueinsum-blas --no-default-features --features "$dtype"
+            selected=$(cargo tree -e features -i cpueinsum -p cpueinsum-blas \
+              --no-default-features --features "$dtype" |
+              sed -n 's/.*cpueinsum feature "\(dtype-[^"]*\)".*/\1/p' | sort -u | tr '\n' ' ')
+            echo "$dtype selects: ${selected:-<none>}"
+            if [ "$selected" != "$dtype " ]; then
+              echo "::error::$dtype build selects '${selected:-<none>}', expected only '$dtype'"
+              exit 1
+            fi
+          done
+      - name: The f64-only backend still runs its suite
+        run: cargo test -p cpueinsum-blas --no-default-features --features dtype-f64
+
   # The allocation gates catch allocation regressions only. The overhead smoke
   # is a second, cheap layer (#23 comment): ratios measured in one run, never
   # absolute times, so a noisy runner cannot fail it spuriously. Small sizes,

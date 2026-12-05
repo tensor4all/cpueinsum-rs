@@ -16,7 +16,7 @@ name = "cpueinsum_capi"
 crate-type = ["cdylib", "staticlib", "rlib"]
 
 [dependencies]
-cpueinsum = { workspace = true, features = ["dtype-f64", "dtype-f32", "dtype-c64", "dtype-c32"] }
+cpueinsum = { workspace = true, features = ["dtype-all"] }
 # The TAPP executor handle this ABI accepts, resolved to its pool.
 tcontract-capi = { workspace = true }
 num-complex = { workspace = true }
