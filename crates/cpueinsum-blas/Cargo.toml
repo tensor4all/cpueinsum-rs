@@ -10,7 +10,7 @@ description = "A CBLAS step backend for cpueinsum: binary steps on the linked BL
 [dependencies]
 cblas-sys = { workspace = true }
 threadteam = { workspace = true }
-cpueinsum = { workspace = true, default-features = false }
+cpueinsum = { workspace = true }
 # The same tcontract cpueinsum re-exports, required directly at the release that
 # has the shared GEMM-axis fusion rule (`tcontract::api::fuse_axes`, tensor4all/tcontract-rs#148).
 tcontract = { workspace = true }
