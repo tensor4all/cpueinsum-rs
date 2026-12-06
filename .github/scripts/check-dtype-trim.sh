@@ -113,9 +113,11 @@ EOF
     else
       echo "$label: no ($foreign) package outside colmat"
     fi
-    residue=$(packages | grep -E "[_-]($foreign)\$" || true)
+    # What is left is, by construction, reachable only through colmat (the pruned
+    # graph above has none of it). Name it and the chain, once per label.
+    residue=$(comm -13 <(sort -u <<<"$(packages --prune colmat)") <(sort -u <<<"$(packages)") | grep -E "[_-]($foreign)\$" || true)
     if [ -n "$residue" ]; then
-      echo "${warn}$label: colmat still pulls $(tr '\n' ' ' <<<"$residue")(t4a-gemm/nano-gemm have no dtype features)"
+      echo "${warn}$label: not trimmed, $(tr '\n' ' ' <<<"$residue")stay in the graph only via colmat -> t4a-gemm/nano-gemm (no dtype features there); their ${foreign//|/\/} kernels are still compiled"
     fi
   done
 done
