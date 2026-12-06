@@ -193,6 +193,7 @@ fn alpha_zero_and_negative_beta() {
     close(&d, &expected, 1e-12);
 }
 
+#[cfg(feature = "dtype-c64")]
 #[test]
 fn complex_alpha_beta() {
     // D[i, j] = alpha * A[i, j] + beta * old_D[i, j] with B = I.

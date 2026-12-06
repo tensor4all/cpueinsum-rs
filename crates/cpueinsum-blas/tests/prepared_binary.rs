@@ -9,7 +9,9 @@ use cpueinsum::tcontract::api::{CSpec, Labels, LayoutSpec, Op, OperandSpec, Prob
 use cpueinsum::tcontract::{PlanConfig, SliceAccumulationSource};
 use cpueinsum::Exec;
 use cpueinsum_blas::{BinaryPlan, BlasError, BlasScalar, ExecutionRoute};
-use num_complex::{Complex32, Complex64};
+#[cfg(feature = "dtype-c32")]
+use num_complex::Complex32;
+use num_complex::Complex64;
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 use std::mem::MaybeUninit;
@@ -136,9 +138,15 @@ fn all_modes<T: Elem + BlasScalar>(tolerance: f64) {
 
 #[test]
 fn all_four_dtypes_scales_and_conjugation_masks() {
+    // Each dtype the graph compiled in: from tcontract 0.20 a disabled family
+    // refuses the elementwise C-handling routes at execution (#108).
+    #[cfg(feature = "dtype-f32")]
     all_modes::<f32>(2e-5);
+    #[cfg(feature = "dtype-f64")]
     all_modes::<f64>(1e-12);
+    #[cfg(feature = "dtype-c32")]
     all_modes::<Complex32>(2e-5);
+    #[cfg(feature = "dtype-c64")]
     all_modes::<Complex64>(1e-12);
 }
 

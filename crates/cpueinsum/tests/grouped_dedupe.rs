@@ -62,10 +62,15 @@ fn bitwise_matches_separate_jobs<T: Elem>(bits: impl Fn(T) -> [u64; 2]) {
 
 #[test]
 fn shared_geometry_is_bitwise_equal_for_all_dtypes_and_conjugations() {
+    // Each dtype the graph compiled in: tcontract 0.20 refuses a disabled one.
+    #[cfg(feature = "dtype-f32")]
     bitwise_matches_separate_jobs::<f32>(|x| [u64::from(x.to_bits()), 0]);
+    #[cfg(feature = "dtype-f64")]
     bitwise_matches_separate_jobs::<f64>(|x| [x.to_bits(), 0]);
+    #[cfg(feature = "dtype-c32")]
     bitwise_matches_separate_jobs::<num_complex::Complex32>(|x| {
         [u64::from(x.re.to_bits()), u64::from(x.im.to_bits())]
     });
+    #[cfg(feature = "dtype-c64")]
     bitwise_matches_separate_jobs::<num_complex::Complex64>(|x| [x.re.to_bits(), x.im.to_bits()]);
 }

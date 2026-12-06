@@ -184,6 +184,7 @@ dependencies = [
  "t4a-desc",
  "tcontract",
  "tcontract-exec",
+ "tcontract-kernel",
  "thiserror 1.0.69",
  "threadteam",
 ]
@@ -1398,9 +1399,9 @@ dependencies = [
 
 [[package]]
 name = "tcontract"
-version = "0.19.0"
+version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dce3619fcfd60c219518b2cbaef26d57e47715786d7703f53c71a065b67d8352"
+checksum = "f14d525dbef37fa732c51942e527513db0f1353a97e441261be540af5dba1cec"
 dependencies = [
  "colmat",
  "num-complex",
@@ -1420,7 +1421,7 @@ dependencies = [
 [[package]]
 name = "tcontract-capi"
 version = "0.1.1"
-source = "git+https://github.com/tensor4all/tcontract-rs.git?rev=0f6a63cb6f06#0f6a63cb6f064031723cf604efb429e484a3fac6"
+source = "git+https://github.com/tensor4all/tcontract-rs.git?rev=886ccee6be6b#886ccee6be6ba963c1be4976eed3328748cbefd7"
 dependencies = [
  "num-complex",
  "strided-view",
@@ -1444,9 +1445,9 @@ dependencies = [
 
 [[package]]
 name = "tcontract-kernel"
-version = "0.17.0"
+version = "0.18.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "159f26d53c07f60fc70ed050db2ce8a849a568a5909f169fa48d09b449227a9b"
+checksum = "c463c5c46dc245613e7edf3dc1eb4164fd9fd7c0d6df64f54ed6b136c0ff5afe"
 dependencies = [
  "num-complex",
 ]

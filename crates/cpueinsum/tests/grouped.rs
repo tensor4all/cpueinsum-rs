@@ -7,7 +7,9 @@ use cpueinsum::{BatchPolicy, BatchStrategy, Exec as BatchExec};
 use cpueinsum::{
     Error, Exec, GroupedError, GroupedGemmJob, GroupedOperand, GroupedPlan, GroupedRoute,
 };
-use num_complex::{Complex32, Complex64};
+#[cfg(feature = "dtype-c32")]
+use num_complex::Complex32;
+use num_complex::Complex64;
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 
@@ -386,9 +388,14 @@ fn scalar_group<T: Elem>(conj: impl Fn(T) -> T + Copy, tol: f64) {
 
 #[test]
 fn grouped_all_dtypes_conjugation_empty_k_and_warm_workspace() {
+    // Each dtype the graph compiled in: tcontract 0.20 refuses a disabled one.
+    #[cfg(feature = "dtype-f32")]
     scalar_group::<f32>(|x| x, 2e-5);
+    #[cfg(feature = "dtype-f64")]
     scalar_group::<f64>(|x| x, 1e-12);
+    #[cfg(feature = "dtype-c32")]
     scalar_group::<Complex32>(|x| x.conj(), 3e-5);
+    #[cfg(feature = "dtype-c64")]
     scalar_group::<Complex64>(|x| x.conj(), 1e-12);
 }
 

@@ -1,11 +1,16 @@
 mod common;
 
-use common::{close, naive, pool_with_reference_costs, Elem, Operand};
+#[cfg(feature = "dtype-c64")]
+use common::pool_with_reference_costs;
+use common::{close, naive, Elem, Operand};
 use core::mem::MaybeUninit;
 use cpueinsum::tcontract::api::{CSpec, Labels, LayoutSpec, Op, OperandSpec, Problem};
 use cpueinsum::tcontract::{PlanConfig, SliceAccumulationSource};
 use cpueinsum::{BinaryPlan, Exec};
-use num_complex::{Complex32, Complex64};
+#[cfg(feature = "dtype-c32")]
+use num_complex::Complex32;
+#[cfg(feature = "dtype-c64")]
+use num_complex::Complex64;
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 
@@ -124,24 +129,28 @@ fn all_modes<T: Elem>(conj: impl Fn(T) -> T + Copy, tolerance: f64, k: usize) {
     }
 }
 
+#[cfg(feature = "dtype-f32")]
 #[test]
 fn f32_semantics() {
     for k in [3, 513] {
         all_modes::<f32>(|x| x, 2e-5, k);
     }
 }
+#[cfg(feature = "dtype-f64")]
 #[test]
 fn f64_semantics() {
     for k in [3, 513] {
         all_modes::<f64>(|x| x, 1e-12, k);
     }
 }
+#[cfg(feature = "dtype-c32")]
 #[test]
 fn c32_semantics() {
     for k in [3, 513] {
         all_modes::<Complex32>(|x| x.conj(), 3e-5, k);
     }
 }
+#[cfg(feature = "dtype-c64")]
 #[test]
 fn c64_semantics() {
     for k in [3, 513] {
@@ -185,6 +194,7 @@ fn zero_scale_nan_and_empty_k_do_not_read_unused_values() {
     }
 }
 
+#[cfg(feature = "dtype-c64")]
 #[test]
 fn parallel_elementwise_fresh_output_with_broadcast_and_reversal() {
     let (rows, cols) = (1024usize, 512usize);

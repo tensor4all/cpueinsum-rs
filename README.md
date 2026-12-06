@@ -163,7 +163,10 @@ Cargo feature each (`dtype-f32`, `dtype-f64`, `dtype-c32`, `dtype-c64`).
 every type. Compiling one out removes its kernel family from the tcontract
 backend: the type still exists and generic code still compiles, but a plan
 that needs it fails at execution with a selection error, so enable exactly the
-families you run. A graph with no `dtype-*` enabled is a build error. Strides
+families you run. A graph with no `dtype-*` enabled is a build error. The
+features reach `tcontract` and `tcontract-kernel` (0.20 / 0.18 gate their
+elementwise hooks and kernel dispatch per dtype); the `colmat` (faer)
+dependency of tcontract still compiles all four GEMM families. Strides
 may be arbitrary, including negative; a label repeated within an input selects
 a diagonal.
 

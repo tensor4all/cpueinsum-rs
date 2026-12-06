@@ -8,6 +8,7 @@ use cpueinsum::{
     contract_into, einsum_into, EinsumPlan, EinsumSpec, Error, Exec, Layout, Pool, Scratch,
     ShapeError, SpecError,
 };
+#[cfg(feature = "dtype-c64")]
 use num_complex::Complex64;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -160,6 +161,7 @@ fn offset_output_and_inputs_through_a_chain() {
     assert!(d[..4].iter().chain(&d[10..]).all(|x| x.is_nan()));
 }
 
+#[cfg(feature = "dtype-c64")]
 #[test]
 fn complex_chain() {
     let mut rng = ChaCha8Rng::seed_from_u64(3);
