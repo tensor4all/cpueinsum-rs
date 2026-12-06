@@ -60,6 +60,9 @@ fn measure(body: impl FnOnce()) -> usize {
     after - before
 }
 
+/// Consecutive warm calls measured; the least allocation count is reported.
+const MEASURED_CALLS: usize = 5;
+
 /// 256 jobs: one `big^3` and 255 `24^3`, on a warm 4-thread context.
 /// Returns the warm call's allocations and its route.
 fn warm_call(big: usize) -> (usize, GroupedRoute) {
@@ -80,12 +83,23 @@ fn warm_call(big: usize) -> (usize, GroupedRoute) {
             .execute_into(&mut exec, 1.0, &lhs, &rhs, &mut out)
             .unwrap();
     }
-    let allocations = measure(|| {
-        let again = plan
-            .execute_into(&mut exec, 1.0, &lhs, &rhs, &mut out)
-            .unwrap();
-        assert_eq!(again, route);
-    });
+    // The counter is process-global, so it also sees a thread that is not
+    // part of the call (macOS CI caught seven allocations in one measured
+    // window of an otherwise allocation-free route, #112). A call that
+    // allocates anything of its own does so on every call, so the least of a
+    // few consecutive warm calls is the call's own allocations: a per-call
+    // allocation still fails, a stray one-off from another thread does not.
+    let allocations = (0..MEASURED_CALLS)
+        .map(|_| {
+            measure(|| {
+                let again = plan
+                    .execute_into(&mut exec, 1.0, &lhs, &rhs, &mut out)
+                    .unwrap();
+                assert_eq!(again, route);
+            })
+        })
+        .min()
+        .unwrap();
     (allocations, route)
 }
 
