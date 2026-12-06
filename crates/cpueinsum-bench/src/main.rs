@@ -310,13 +310,13 @@ fn measure(args: &Args) -> ExitCode {
         Err(e) => return die(&format!("cannot create a {requested}-worker pool: {e}")),
     };
     let pool = Pool::borrow(&thread_pool);
-    let rayon_threads = pool.size();
+    let pool_threads = pool.size();
     let mut exec = match Exec::new(&pool, requested) {
         Ok(exec) => exec,
         Err(e) => return die(&format!("cannot set a {requested}-thread budget: {e}")),
     };
     let vendor_threads = exec.budget();
-    if let Err(message) = harness::thread_readback(requested, rayon_threads, vendor_threads) {
+    if let Err(message) = harness::thread_readback(requested, pool_threads, vendor_threads) {
         return die(&message);
     }
 
@@ -338,7 +338,7 @@ fn measure(args: &Args) -> ExitCode {
         reps: args.reps,
         prime_ms: args.prime_ms,
         threads: requested,
-        rayon_threads,
+        pool_threads,
         vendor_threads,
         mode: match args.command {
             Command::Verify => Mode::Verify,

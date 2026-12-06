@@ -59,6 +59,6 @@ fn thread_readback_accepts_a_granted_request_and_refuses_a_clamp() {
     assert!(thread_readback(2, 2, 2).is_ok());
     let err = thread_readback(4, 2, 2).unwrap_err();
     assert!(err.contains("requested 4"), "{err}");
-    assert!(err.contains("2 rayon worker"), "{err}");
+    assert!(err.contains("2 pool worker"), "{err}");
     assert!(thread_readback(4, 4, 2).is_err());
 }
