@@ -175,7 +175,7 @@ dependencies = [
 
 [[package]]
 name = "cpueinsum"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "num-complex",
  "rand",
@@ -200,7 +200,7 @@ dependencies = [
 
 [[package]]
 name = "cpueinsum-blas"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "blas-src",
  "cblas-sys",
