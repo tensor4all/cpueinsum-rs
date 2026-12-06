@@ -112,10 +112,12 @@ jobs:
   # to every other job: a regression of #101/#102 would pass silently. This is
   # the guard (#104): a scratch consumer *outside* the workspace asks for one
   # dtype only (the isolated resolution a downstream user gets), then
-  # `cargo tree -e features` must show that `cpueinsum` and `tcontract` select
-  # that family and nothing else. The consumer build and the f64-only backend
-  # suite then compile and run the trimmed graph; its dtype-specific reference
-  # tests are feature-gated. One ubuntu job: an apt install of the system
+  # `cargo tree` must show that `cpueinsum`, `tcontract` and `tcontract-kernel`
+  # select that family (plus the real family a complex one implies in the
+  # tcontract crates) and that no f32/c32 feature or package is in a dtype-f64
+  # graph outside colmat (#108; `.github/scripts/check-dtype-trim.sh`). The
+  # consumer builds and the f64-only backend suite then compile and run the
+  # trimmed graph; its dtype-specific reference tests are feature-gated. One ubuntu job: an apt install of the system
   # OpenBLAS for the test link, then one debug build per dtype. The tcontract
   # stack dominates on a cold cache (minutes, not the test lane's ten-plus) and
   # the rust-cache shares its dependency artifacts with the other jobs.
@@ -132,45 +134,21 @@ jobs:
           save-if: ${{ github.event_name == 'push' || github.event_name == 'schedule' }}
       - name: System BLAS
         run: sudo apt-get update && sudo apt-get install -y libopenblas-dev
-      - name: One dtype family trims cpueinsum and tcontract
-        run: |
-          set -euo pipefail
-          # A scratch consumer, not a workspace member: only its own dependency
-          # requests are resolution roots, so `-capi`/`-bench`/`-replay` cannot
-          # unify the other three families back on. It depends on
-          # `cpueinsum-blas` only, so the `cpueinsum` and `tcontract` features
-          # it sees are the ones `cpueinsum-blas` actually forwards.
-          scratch=$(mktemp -d)
-          trap 'rm -rf "$scratch"' EXIT
-          for dtype in dtype-f64 dtype-c64; do
-            dir="$scratch/$dtype"
-            mkdir -p "$dir/src"
-            : > "$dir/src/lib.rs"
-            cat > "$dir/Cargo.toml" <<EOF
-          [package]
-          name = "trim-check"
-          version = "0.0.0"
-          edition = "2021"
-
-          [dependencies]
-          cpueinsum-blas = { path = "$PWD/crates/cpueinsum-blas", default-features = false, features = ["$dtype"] }
-          EOF
-            cargo build --manifest-path "$dir/Cargo.toml" --target-dir "$PWD/target"
-            for crate in cpueinsum tcontract; do
-              selected=$(cargo tree --manifest-path "$dir/Cargo.toml" \
-                -e features -i "$crate" |
-                sed -n 's/.*feature "\(dtype-[^"]*\)".*/\1/p' | sort -u | tr '\n' ' ')
-              echo "$dtype: $crate selects ${selected:-<none>}"
-              if [ "$selected" != "$dtype " ]; then
-                echo "::error::$dtype selects '${selected:-<none>}' for $crate, expected only '$dtype'"
-                exit 1
-              fi
-            done
-          done
+      - name: One dtype family trims cpueinsum, tcontract and tcontract-kernel
+        # Scratch consumers of `cpueinsum` and of `cpueinsum-blas`, one dtype
+        # each: the selected `dtype-*` per crate, no foreign-family feature
+        # anywhere, no foreign-family package outside colmat (#108). The
+        # colmat residue (t4a-gemm/nano-gemm f32+c32) is a warning annotation.
+        run: .github/scripts/check-dtype-trim.sh --build dtype-f64 dtype-c64
+      # From tcontract 0.20 a disabled family is refused at execution, so these
+      # suites run only the dtypes the graph compiled in (#108). `--lib --tests`
+      # for cpueinsum: its doctests are written against `Complex64`.
+      - name: The f64-only core still runs its suite
+        run: cargo test --profile ci -p cpueinsum --no-default-features --features dtype-f64 --lib --tests
       - name: The f64-only backend still runs its suite
         run: cargo test --profile ci -p cpueinsum-blas --no-default-features --features dtype-f64
-      - name: Clippy the f64-only backend
-        run: cargo clippy -p cpueinsum-blas --no-default-features --features dtype-f64 --all-targets -- -D warnings
+      - name: Clippy the f64-only core and backend
+        run: cargo clippy -p cpueinsum -p cpueinsum-blas --no-default-features --features dtype-f64 --all-targets -- -D warnings
 
   # The allocation gates catch allocation regressions only. The overhead smoke
   # is a second, cheap layer (#23 comment): ratios measured in one run, never

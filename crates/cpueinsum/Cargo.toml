@@ -15,18 +15,22 @@ num-complex = { workspace = true }
 strided-view = { workspace = true }
 thiserror = { workspace = true }
 tcontract = { workspace = true }
+# Not used in code: named so the `dtype-*` features below reach the kernel crate
+# directly and the manifest itself requires the dtype-gated 0.18 kernels (#108).
+tcontract-kernel = { workspace = true }
 tcontract-exec = { workspace = true }
 t4a-desc = { workspace = true }
 
 [features]
-# Kernel families per dtype, forwarded to tcontract. Default = all four.
+# Kernel families per dtype, forwarded to tcontract and tcontract-kernel.
+# Default = all four.
 default = ["dtype-all"]
 # The one spelling of the full set; the other workspace members ask for this.
 dtype-all = ["dtype-f64", "dtype-f32", "dtype-c64", "dtype-c32"]
-dtype-f64 = ["tcontract/dtype-f64"]
-dtype-f32 = ["tcontract/dtype-f32"]
-dtype-c64 = ["tcontract/dtype-c64"]
-dtype-c32 = ["tcontract/dtype-c32"]
+dtype-f64 = ["tcontract/dtype-f64", "tcontract-kernel/dtype-f64"]
+dtype-f32 = ["tcontract/dtype-f32", "tcontract-kernel/dtype-f32"]
+dtype-c64 = ["tcontract/dtype-c64", "tcontract-kernel/dtype-c64"]
+dtype-c32 = ["tcontract/dtype-c32", "tcontract-kernel/dtype-c32"]
 
 [dev-dependencies]
 rand = { workspace = true }

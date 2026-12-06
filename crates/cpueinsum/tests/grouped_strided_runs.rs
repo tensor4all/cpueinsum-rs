@@ -265,13 +265,25 @@ fn same_results<T: Num>(jobs: &[GroupedGemmJob], ops: [Op; 3]) -> usize {
     runs.strided_runs().len()
 }
 
+/// Every dtype the graph compiled in (tcontract 0.20 refuses a disabled one);
+/// the run count is a property of the job list, so all of them agree.
 fn all_dtypes(jobs: &[GroupedGemmJob]) -> usize {
-    let n = same_results::<f64>(jobs, [Op::Identity; 3]);
-    assert_eq!(same_results::<f32>(jobs, [Op::Identity; 3]), n);
+    #[cfg(any(feature = "dtype-c32", feature = "dtype-c64"))]
     let conj = [Op::Conjugate, Op::Identity, Op::Conjugate];
-    assert_eq!(same_results::<Complex32>(jobs, conj), n);
-    assert_eq!(same_results::<Complex64>(jobs, [Op::Identity; 3]), n);
-    assert_eq!(same_results::<Complex64>(jobs, conj), n);
+    let counts = [
+        #[cfg(feature = "dtype-f64")]
+        same_results::<f64>(jobs, [Op::Identity; 3]),
+        #[cfg(feature = "dtype-f32")]
+        same_results::<f32>(jobs, [Op::Identity; 3]),
+        #[cfg(feature = "dtype-c32")]
+        same_results::<Complex32>(jobs, conj),
+        #[cfg(feature = "dtype-c64")]
+        same_results::<Complex64>(jobs, [Op::Identity; 3]),
+        #[cfg(feature = "dtype-c64")]
+        same_results::<Complex64>(jobs, conj),
+    ];
+    let n = counts[0];
+    assert!(counts.iter().all(|&count| count == n), "{counts:?}");
     n
 }
 

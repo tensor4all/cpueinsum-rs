@@ -130,12 +130,14 @@ fn shared_group_matches_single_einsums<T: Elem + BlasScalar + Send + Sync>(fallb
     }
 }
 
+#[cfg(feature = "dtype-f64")]
 #[test]
 fn shared_f64_group_matches_single_einsums() {
     shared_group_matches_single_einsums::<f64>(false);
     shared_group_matches_single_einsums::<f64>(true);
 }
 
+#[cfg(feature = "dtype-c64")]
 #[test]
 fn shared_c64_group_matches_single_einsums() {
     shared_group_matches_single_einsums::<num_complex::Complex64>(false);

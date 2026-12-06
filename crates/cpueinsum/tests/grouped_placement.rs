@@ -9,6 +9,7 @@ use common::pool_with_reference_costs;
 use core::mem::MaybeUninit;
 use cpueinsum::tcontract::PlanConfig;
 use cpueinsum::{Exec, GroupedGemmJob, GroupedPlan, GroupedRoute, Scalar};
+#[cfg(feature = "dtype-c64")]
 use num_complex::Complex64;
 
 /// One dominant `192^3` job and fifteen `16^3` jobs, in that order, packed
@@ -108,6 +109,7 @@ fn placed_f64_outputs_are_bitwise_the_serial_per_job_route() {
     bitwise_against_serial(PlanConfig::packed(), |x, _| x, 0.75, -1.25);
 }
 
+#[cfg(feature = "dtype-c64")]
 #[test]
 fn placed_c64_outputs_are_bitwise_the_serial_per_job_route() {
     bitwise_against_serial(
