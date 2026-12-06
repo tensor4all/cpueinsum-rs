@@ -50,6 +50,7 @@ fn widths(route: GroupedRoute) -> (usize, usize) {
             lanes,
             item_threads,
         } => (lanes, item_threads),
+        GroupedRoute::Placed { lanes, widest } => (lanes, widest),
         _ => panic!("unexpected route {route:?}"),
     }
 }
