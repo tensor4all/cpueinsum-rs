@@ -117,7 +117,7 @@ pub struct Record {
     /// The requested thread budget.
     pub threads: usize,
     /// The pool's worker count, read from the live pool.
-    pub rayon_threads: usize,
+    pub pool_threads: usize,
     /// The operation budget the runtime actually granted.
     pub vendor_threads: usize,
     /// The cell's outcome.
@@ -159,7 +159,7 @@ impl Record {
             batch: batch.to_string(),
             row: row.to_string(),
             threads: config.threads,
-            rayon_threads: config.rayon_threads,
+            pool_threads: config.pool_threads,
             vendor_threads: config.vendor_threads,
             status: Status::Skipped,
             note: String::new(),
@@ -195,7 +195,7 @@ pub struct Config {
     /// The requested thread budget.
     pub threads: usize,
     /// The pool's worker count, observed from the live pool.
-    pub rayon_threads: usize,
+    pub pool_threads: usize,
     /// The operation budget the runtime actually granted.
     pub vendor_threads: usize,
     /// Measure or check.
@@ -226,12 +226,12 @@ pub fn declared_shape(spec: &str, family: &str) -> (String, String, String) {
 /// a clamped request must fail here rather than be echoed as effective.
 pub fn thread_readback(
     requested: usize,
-    rayon_threads: usize,
+    pool_threads: usize,
     vendor_threads: usize,
 ) -> Result<(), String> {
-    if rayon_threads != requested || vendor_threads != requested {
+    if pool_threads != requested || vendor_threads != requested {
         return Err(format!(
-            "requested {requested} thread(s) but the runtime grants {rayon_threads} rayon \
+            "requested {requested} thread(s) but the runtime grants {pool_threads} pool \
              worker(s) and a {vendor_threads}-thread operation budget; refusing to report the \
              request as effective"
         ));
@@ -686,7 +686,7 @@ pub fn write_census(path: &str, records: &[Record]) -> std::io::Result<()> {
 /// chronological per-call samples and the requested statistic.
 pub fn write_timed(path: &str, records: &[Record]) -> std::io::Result<()> {
     let mut text = String::from(
-        "regime,family,dtype,order,m,n,k,batch,row,threads,status,note,total_ms,per_item_us,samples_ms,rayon_threads,vendor_threads,case_m,case_n,case_k\n",
+        "regime,family,dtype,order,m,n,k,batch,row,threads,status,note,total_ms,per_item_us,samples_ms,pool_threads,vendor_threads,case_m,case_n,case_k\n",
     );
     for r in records {
         let batch: f64 = r.batch.parse().unwrap_or(1.0);
@@ -723,7 +723,7 @@ pub fn write_timed(path: &str, records: &[Record]) -> std::io::Result<()> {
                 total,
                 per_item,
                 samples,
-                r.rayon_threads.to_string(),
+                r.pool_threads.to_string(),
                 r.vendor_threads.to_string(),
                 r.case_m.clone(),
                 r.case_n.clone(),

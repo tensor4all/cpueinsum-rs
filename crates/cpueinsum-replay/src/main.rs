@@ -696,7 +696,7 @@ fn census_csv(args: &Args, records: &[Record]) -> String {
 
 /// Header of the timed CSV; `export` reads these columns by name.
 pub const TIMED_HEADER: &str = "regime,family,dtype,order,m,n,k,batch,row,threads,status,note,\
-total_ms,per_item_us,samples_ms,rayon_threads,vendor_threads,case_m,case_n,case_k,capture,\
+total_ms,per_item_us,samples_ms,pool_threads,vendor_threads,case_m,case_n,case_k,capture,\
 capture_sha256,job_m,job_n,job_k,route_observed,inner_calls";
 
 fn timed_csv(args: &Args, records: &[Record]) -> String {
