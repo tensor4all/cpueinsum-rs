@@ -16,8 +16,8 @@
 #   2. No package in the graph has a feature of the foreign families enabled
 #      (`dtype-f32`/`dtype-c32` for an f64/c64 build, and the reverse).
 #   3. No package of the foreign families (`*-f32`/`*-c32`, ...) is in the graph
-#      outside `colmat`. `colmat` 0.34 (faer, a non-optional dependency of tcontract
-#      0.20 and tcontract-exec 0.15) depends unconditionally on `t4a-gemm` and
+#      outside `colmat`. `colmat` 0.35 (faer, a non-optional dependency of tcontract
+#      0.21 and tcontract-exec 0.16) depends unconditionally on `t4a-gemm` and
 #      `nano-gemm`, which pull every per-dtype GEMM crate and offer no feature to
 #      drop one. That residue is printed as a warning, not a failure, until colmat
 #      gates it; any other foreign-family package fails the check.
