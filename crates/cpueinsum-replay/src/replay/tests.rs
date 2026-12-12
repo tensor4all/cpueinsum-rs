@@ -25,7 +25,11 @@ fn naive_is_the_definition() {
 
 #[test]
 fn every_route_matches_the_definition_exactly() {
-    let pool = threadteam::Pool::builder().threads(2).build().unwrap();
+    let pool = threadteam::Pool::builder()
+        .threads(2)
+        .acquire_timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
     let team = pool.into_team(2).unwrap();
     let mut exec = Exec::from_token(team.exec(2), None, BatchPolicy::default());
     for fresh in [false, true] {
