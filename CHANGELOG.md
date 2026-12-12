@@ -10,6 +10,37 @@ release commits and their tags (`git tag -l 'cpueinsum-v*'`).
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-12
+
+Released together: `cpueinsum` 0.20.0 and `cpueinsum-blas` 0.20.0, on the
+tcontract 0.22.0 / tcontract-exec 0.17.0 train (`colmat` 0.36.0).
+
+### Changed — dependencies: the colmat 0.36 train
+
+- `tcontract` moves `0.21.0` -> `0.22.0` and `tcontract-exec` moves
+  `0.16.0` -> `0.17.0`; `tcontract-kernel` stays `0.18.0` (it does not depend on
+  `colmat`). Both moved releases require `colmat` `^0.36.0`, so `colmat` moves
+  `0.35.0` -> `0.36.0` (tensor4all/tcontract-rs#259). The point of the move is
+  one `colmat` and one `tcontract-exec` identity in a consumer's graph:
+  `cargo tree --workspace -i colmat`, `cargo tree --workspace -i tcontract`, and
+  `cargo tree --workspace -i tcontract-exec` each show one version here, so
+  downstream `tenferro-rs` can adopt `tlinalg` 0.16.0 (`colmat` `^0.36.0`,
+  `tcontract-exec` `^0.17.0`) alongside `cpueinsum` 0.20.0.
+- The private `tcontract-capi` git dependency moves to the `v0.22.0` tag
+  (rev `22d802d3f6eb`, commit `22d802d3f6ebc779b0a158e6fde965efa866ba49`), and
+  the `[patch."https://github.com/tensor4all/tcontract-rs.git"]` block follows
+  to `tcontract` 0.22.0 / `tcontract-exec` 0.17.0 / `tcontract-kernel` 0.18.0,
+  so the registry releases stay the only copies of those crates in the graph and
+  `Exec` stays one type at the C API boundary.
+- No source change: `tcontract` 0.22.0 / `tcontract-exec` 0.17.0 carry no `src/`
+  change over 0.21.0 / 0.16.0. The versions here are a minor bump (`0.19.0` ->
+  `0.20.0`) regardless, because `cpueinsum` re-exports `tcontract-exec`'s types
+  (`Exec`, `Workspace`, `WorkspaceReq`, `BatchStrategy`, `BatchQuery`,
+  `BatchPolicy`, `BatchDecision`, `WorkModel`, `Pool`, `ArenaProvider`,
+  `WorkspaceProvider`) and takes them in its public API, so a caller that names
+  `tcontract-exec` itself must resolve the same release: the moved `Exec` type
+  identity is a breaking change for that caller.
+
 ## [0.19.0] - 2026-12-11
 
 Released together: `cpueinsum` 0.19.0 and `cpueinsum-blas` 0.19.0, on the
