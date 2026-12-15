@@ -98,9 +98,8 @@ fn vendor_group_preparation_builds_no_native_child() {
     }
     let (_, _, one) = measured[0];
     for (count, calls, bytes) in &measured {
-        // One request per metadata vector: the job vector, the distinct
-        // geometry table and the vendor job vector. Nothing grows per job.
-        assert!(*calls <= 3, "{count} jobs: {calls} requests");
+        // Bounded metadata and summary tables; no allocation per job.
+        assert!(*calls <= 13, "{count} jobs: {calls} requests");
         if *count == 1 {
             // One job's whole metadata is far below one native child, so this
             // fails the moment the vendor route prepares numerical children.
@@ -112,7 +111,7 @@ fn vendor_group_preparation_builds_no_native_child() {
         // One prepared GEMM per job: three operand sides, the batch extents and
         // the caller's spans. A native child is 16x larger.
         assert!(
-            *bytes <= one + 512 * (count - 1),
+            *bytes <= one + 640 * (count - 1),
             "compact per-job vendor metadata, {count} jobs: {bytes} bytes"
         );
     }

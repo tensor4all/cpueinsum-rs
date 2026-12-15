@@ -334,3 +334,80 @@ fn a_warm_call_reuses_its_placement_until_the_context_changes() {
     assert_eq!(placements(&mut narrower, &mut out, 1.0), 1);
     assert_eq!(placements(&mut narrower, &mut out, 1.0), 0);
 }
+
+#[test]
+fn grouped_summary_is_independent_of_route() {
+    let jobs = [
+        GroupedGemmJob::new(0, 0, 0, 2, 2, 2),
+        GroupedGemmJob::new(4, 4, 4, 2, 2, 2),
+        GroupedGemmJob::new(0, 0, 8, 1, 1, 1),
+    ];
+    let prepared = GroupedPlan::<f64>::prepare_jobs(&jobs).unwrap();
+    for execution in [GroupedExecution::PerJob, GroupedExecution::Fused] {
+        let forced = GroupedPlan::<f64>::prepare_jobs_with(
+            &jobs,
+            GroupedOptions::default().with_execution(execution),
+        )
+        .unwrap();
+        assert_eq!(forced.summary(), prepared.summary());
+    }
+    assert_eq!(
+        prepared.summary(),
+        &GroupedSummary {
+            job_count: 3,
+            distinct_geometries: 2,
+            job_work: vec![1, 8, 8],
+            largest_job_work_share: 8.0 / 17.0,
+            run_coverage: 2.0 / 3.0,
+        }
+    );
+}
+
+#[test]
+fn fused_matches_auto_and_checks_before_writing() {
+    let jobs = [
+        GroupedGemmJob::new(0, 0, 0, 2, 2, 2),
+        GroupedGemmJob::new(0, 0, 4, 1, 1, 1),
+    ];
+    let cfg = PlanConfig::default();
+    let options = GroupedOptions::default().with_execution(GroupedExecution::Fused);
+    let fused =
+        GroupedPlan::<f64>::new_with_options(&jobs, Default::default(), &cfg, options).unwrap();
+    let auto = GroupedPlan::<f64>::new(&jobs, &cfg).unwrap();
+    let mut exec = Exec::serial();
+    let a = [1.0, 2.0, 3.0, 4.0];
+    let b = [5.0, 6.0, 7.0, 8.0];
+    let correct = [23.0, 34.0, 31.0, 46.0, 5.0];
+    let mut out = [99.0; 5];
+    assert!(matches!(
+        fused.execute_into(&mut exec, 1.0, &a[..3], &b, &mut out),
+        Err(Error::Grouped(GroupedError::Bounds { job: 0, .. }))
+    ));
+    assert_eq!(out, [99.0; 5]);
+    assert!(matches!(
+        fused
+            .execute_into(&mut exec, 1.0, &a, &b, &mut out)
+            .unwrap(),
+        GroupedRoute::Fused(_)
+    ));
+    assert_eq!(out, correct);
+    assert_eq!(
+        auto.execute_into(&mut exec, 1.0, &a, &b, &mut out).unwrap(),
+        GroupedRoute::Serial
+    );
+    assert_eq!(out, correct);
+    fused
+        .execute_into_accum(&mut exec, 1.0, &a, &b, 2.0, &mut out)
+        .unwrap();
+    assert_eq!(out, correct.map(|x| 3.0 * x));
+    let mut storage = [MaybeUninit::uninit(); 5];
+    let (fresh, route) = fused
+        .execute_uninit(&mut exec, 1.0, &a, &b, 0.0, &mut storage)
+        .unwrap();
+    assert!(matches!(route, GroupedRoute::Fused(_)));
+    assert_eq!(fresh, correct);
+    assert!(matches!(
+        GroupedPlan::<f64>::new_with_options(&jobs, [Op::Conjugate; 3], &cfg, options),
+        Err(Error::Grouped(GroupedError::FusedUnavailable { .. }))
+    ));
+}

@@ -149,8 +149,8 @@ fn vendor_plan_construction_reuses_group_order_storage() {
     );
     for (count, native, vendor) in groups {
         assert!(
-            native <= 4,
-            "one geometry: compact jobs, geometry table, child buffer and the child's Arc"
+            native <= 14,
+            "one geometry: bounded metadata, summary tables and one child"
         );
         // #52: the vendor route prepares its own jobs instead of the native
         // children. Since #79 each native child is its own `Arc`, so the vendor

@@ -95,6 +95,12 @@ impl GroupedGemmJob {
 /// ```
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum GroupedError {
+    /// The forced fused route cannot represent the requested plan.
+    #[error("fused grouped execution is unavailable: {reason}")]
+    FusedUnavailable {
+        /// Why the route was refused.
+        reason: &'static str,
+    },
     /// Checked planning arithmetic overflowed.
     #[error("grouped job {job} overflowed while computing {what}")]
     Overflow {
@@ -206,6 +212,8 @@ const GROUPED_SECTIONS: u32 = 1;
 /// See [`GroupedPlan::execute_into`] for a runnable route observation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GroupedRoute {
+    /// The fused grouped executor handled the call.
+    Fused(tcontract::ExecutionRoute),
     /// There were no jobs.
     Empty,
     /// All jobs ran on the calling thread, one thread per item.
@@ -254,9 +262,44 @@ pub enum GroupedRoute {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GroupedOptions {
     strided_runs: bool,
+    execution: GroupedExecution,
+}
+
+/// Kernel route chosen at preparation, independent of [`BatchStrategy`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GroupedExecution {
+    /// Keep the existing route; fitted selection awaits tensor4all/cpueinsum-benchmark#18 timings.
+    #[default]
+    Auto,
+    /// Execute one child per job, without strided-run batching.
+    PerJob,
+    /// Force tcontract's fused executor (identity ops and built-in plans only).
+    Fused,
+}
+
+/// Workload features recorded at preparation, before choosing a kernel route.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GroupedSummary {
+    /// Number of original jobs, including zero-work jobs.
+    pub job_count: usize,
+    /// Number of distinct `(m, k, n)` geometries.
+    pub distinct_geometries: usize,
+    /// Ascending distribution of per-job `m * k * n` work.
+    pub job_work: Vec<u128>,
+    /// Fraction of total work belonging to the largest job (zero for no work).
+    pub largest_job_work_share: f64,
+    /// Fraction of jobs eligible for strided runs (zero for an empty batch).
+    pub run_coverage: f64,
 }
 
 impl GroupedOptions {
+    /// Choose a kernel route. Explicit routes take precedence over the legacy
+    /// strided-run option.
+    pub const fn with_execution(mut self, execution: GroupedExecution) -> Self {
+        self.execution = execution;
+        self
+    }
+
     /// Execute each batched strided run as one child (cpueinsum-rs#78).
     ///
     /// A *strided run* is a maximal contiguous sequence of jobs, in the
@@ -401,6 +444,8 @@ struct RunChild {
 /// See [`GroupedPlan::from_prepared_with`].
 #[derive(Clone, Debug)]
 pub struct PreparedGroupedJobs {
+    fused_batch: Option<GemmBatch>,
+    summary: GroupedSummary,
     jobs: Vec<PreparedJob>,
     /// One entry per distinct local geometry, in child-index order.
     children: Vec<ChildGeometry>,
@@ -639,6 +684,11 @@ impl ChildKey {
 }
 
 impl PreparedGroupedJobs {
+    /// Features of this batch, independent of its selected execution route.
+    pub fn summary(&self) -> &GroupedSummary {
+        &self.summary
+    }
+
     /// The batched strided runs, in original job order: each has at least two
     /// jobs and executes as one child. Empty unless
     /// [`GroupedOptions::with_strided_runs`] was set; jobs outside every listed
@@ -752,6 +802,7 @@ impl PreparedGroupedJobs {
 /// ```
 #[derive(Debug)]
 pub struct GroupedPlan<T: Scalar> {
+    fused: Option<Box<tcontract::FusedGemmPlan<T>>>,
     meta: PreparedGroupedJobs,
     plans: Vec<Arc<Plan<T>>>,
     /// The per-job route's last `Auto` placement and its working tables, so a
@@ -904,6 +955,7 @@ impl<T: Scalar> GroupedPlan<T> {
         let mut required_out = 0;
         let mut work = 0u128;
         let mut max_job_work = 0u128;
+        let mut job_distribution = Vec::with_capacity(jobs.len());
 
         for (id, &job) in jobs.iter().enumerate() {
             let lhs_len = checked_product(id, job.rows, job.contracted, "lhs size")?;
@@ -939,6 +991,7 @@ impl<T: Scalar> GroupedPlan<T> {
                 })
             })?;
             max_job_work = max_job_work.max(job_work);
+            job_distribution.push(job_work);
 
             isize_dim(id, job.rows, "rows")?;
             isize_dim(id, job.contracted, "contracted")?;
@@ -1007,7 +1060,34 @@ impl<T: Scalar> GroupedPlan<T> {
         }
         // Restore the output-sorted storage order the execution paths index by.
         prepared.sort_unstable_by_key(by_output);
+        let batch = compact_batch(jobs, scalar_kind(T::STORAGE));
+        let runs = batch
+            .as_ref()
+            .map_or_else(Vec::new, |batch| batched_runs(batch, jobs, &prepared));
+        job_distribution.sort_unstable();
+        let summary = GroupedSummary {
+            job_count: jobs.len(),
+            distinct_geometries: children.len(),
+            job_work: job_distribution,
+            largest_job_work_share: if work == 0 {
+                0.0
+            } else {
+                max_job_work as f64 / work as f64
+            },
+            run_coverage: if jobs.is_empty() {
+                0.0
+            } else {
+                runs.iter().map(|run| run.len).sum::<usize>() as f64 / jobs.len() as f64
+            },
+        };
+        let fused_batch = if options.execution == GroupedExecution::Fused {
+            Some(batch.ok_or_else(|| fused_unavailable("invalid GEMM descriptor"))?)
+        } else {
+            None
+        };
         let mut prepared = PreparedGroupedJobs {
+            fused_batch,
+            summary,
             jobs: prepared,
             children,
             required_lhs,
@@ -1020,11 +1100,8 @@ impl<T: Scalar> GroupedPlan<T> {
             items: Vec::new(),
             max_item_work: max_job_work,
         };
-        if options.strided_runs {
-            let runs = batched_runs(jobs, scalar_kind(T::STORAGE), &prepared.jobs);
-            if !runs.is_empty() {
-                plan_runs(&mut prepared, jobs, runs)?;
-            }
+        if options.execution == GroupedExecution::Auto && options.strided_runs && !runs.is_empty() {
+            plan_runs(&mut prepared, jobs, runs)?;
         }
         Ok(prepared)
     }
@@ -1145,7 +1222,7 @@ impl<T: Scalar> GroupedPlan<T> {
     /// distinct geometry, in child-index order. Only caller-supplied plans
     /// (`verify`) are checked against their key; built-in ones come from it.
     fn with_children<F>(
-        prepared: PreparedGroupedJobs,
+        mut prepared: PreparedGroupedJobs,
         ops: [Op; 3],
         config: &PlanConfig,
         verify: bool,
@@ -1154,6 +1231,21 @@ impl<T: Scalar> GroupedPlan<T> {
     where
         F: FnMut(&ChildKey) -> tcontract::Result<Arc<Plan<T>>>,
     {
+        if let Some(batch) = prepared.fused_batch.take() {
+            if verify || ops != [Op::Identity; 3] {
+                return Err(fused_unavailable(
+                    "caller-supplied children or non-identity ops",
+                ));
+            }
+            let fused = tcontract::FusedGemmPlan::new(batch, config)
+                .map_err(|source| Error::Contract { step: 0, source })?;
+            return Ok(Self {
+                fused: Some(Box::new(fused)),
+                meta: prepared,
+                plans: Vec::new(),
+                lanes: Mutex::new(LaneCache::default()),
+            });
+        }
         // One key, re-pointed per geometry: the config is cloned once per
         // grouped plan, not once per child.
         let mut key = ChildKey::new(T::STORAGE, ops, config);
@@ -1186,6 +1278,7 @@ impl<T: Scalar> GroupedPlan<T> {
             plans.push(Arc::new(plan));
         }
         Ok(Self {
+            fused: None,
             meta: prepared,
             plans,
             lanes: Mutex::new(LaneCache::default()),
@@ -1232,6 +1325,9 @@ impl<T: Scalar> GroupedPlan<T> {
     /// [`EinsumPlan::native_workspace_req`](crate::EinsumPlan::native_workspace_req)
     /// for the workspace-preparation contract.
     pub fn native_workspace_req(&self, exec: &Exec<'_>, output: OutputContract) -> WorkspaceReq {
+        if let Some(fused) = &self.fused {
+            return fused.workspace_req();
+        }
         let mut req = WorkspaceReq::default();
         for plan in &self.plans {
             let r = plan.workspace_req(exec, output);
@@ -1392,6 +1488,13 @@ impl<T: Scalar> GroupedPlan<T> {
         out: &'d mut [MaybeUninit<T>],
     ) -> Result<(&'d mut [T], GroupedRoute)> {
         self.validate_uninit(beta, out.len())?;
+        if let Some(fused) = &self.fused {
+            self.check_buffer_bounds(lhs.len(), rhs.len(), out.len())?;
+            let (out, route) = fused
+                .execute_uninit(exec, alpha, lhs, rhs, out)
+                .map_err(|source| Error::Contract { step: 0, source })?;
+            return Ok((out, GroupedRoute::Fused(route)));
+        }
         let widths = self.prepare(exec, alpha, lhs, rhs, out.len(), OutputContract::Fresh)?;
         let source = SliceAccumulationSource::Absent;
         // One publication: the lower helper proves the jobs' receipts cover the
@@ -1423,6 +1526,13 @@ impl<T: Scalar> GroupedPlan<T> {
         accumulate: bool,
         out: &mut [T],
     ) -> Result<GroupedRoute> {
+        if let Some(fused) = &self.fused {
+            self.check_buffer_bounds(lhs.len(), rhs.len(), out.len())?;
+            let route = fused
+                .execute_into_accum(exec, alpha, lhs, rhs, beta, out)
+                .map_err(|source| Error::Contract { step: 0, source })?;
+            return Ok(GroupedRoute::Fused(route));
+        }
         let widths = self.prepare(
             exec,
             alpha,
@@ -1489,9 +1599,14 @@ impl<T: Scalar> GroupedPlan<T> {
         // any write, so the outer width is fixed before the children run.
         let widths = self.lane_decision(exec)?;
 
+        self.check_buffer_bounds(lhs.len(), rhs.len(), out_len)?;
+        self.admit_children(exec, alpha, contract, widths)
+    }
+
+    fn check_buffer_bounds(&self, lhs_len: usize, rhs_len: usize, out_len: usize) -> Result<()> {
         // Construction checked every endpoint against these aggregate lengths.
-        if lhs.len() < self.required_lhs_len()
-            || rhs.len() < self.required_rhs_len()
+        if lhs_len < self.required_lhs_len()
+            || rhs_len < self.required_rhs_len()
             || out_len < self.required_out_len()
         {
             // Stored order is by output offset; retain lowest original error ID.
@@ -1505,13 +1620,13 @@ impl<T: Scalar> GroupedPlan<T> {
                         GroupedOperand::Lhs,
                         job.meta.lhs_offset,
                         job.meta.lhs_len,
-                        lhs.len(),
+                        lhs_len,
                     ),
                     (
                         GroupedOperand::Rhs,
                         job.meta.rhs_offset,
                         job.meta.rhs_len,
-                        rhs.len(),
+                        rhs_len,
                     ),
                     (
                         GroupedOperand::Output,
@@ -1529,6 +1644,16 @@ impl<T: Scalar> GroupedPlan<T> {
                 return Err(error);
             }
         }
+        Ok(())
+    }
+
+    fn admit_children(
+        &self,
+        exec: &mut Exec<'_>,
+        alpha: T,
+        contract: OutputContract,
+        widths: Widths,
+    ) -> Result<Widths> {
         {
             // Single jobs next to batched runs keep the per-job route's context.
             let single_exec = widths.single_context(exec);
@@ -2501,11 +2626,7 @@ fn scalar_kind(dtype: DType) -> ScalarKind {
 /// the prepared output order of the same jobs (non-empty outputs first, by
 /// offset); it is derived from `jobs`, so the result is a function of `jobs`
 /// and the element size alone.
-fn batched_runs(
-    jobs: &[GroupedGemmJob],
-    scalar: ScalarKind,
-    sorted: &[PreparedJob],
-) -> Vec<GemmRun> {
+fn compact_batch(jobs: &[GroupedGemmJob], scalar: ScalarKind) -> Option<GemmBatch> {
     let ops = GemmOps {
         a: Trans::N,
         b: Trans::N,
@@ -2527,9 +2648,14 @@ fn batched_runs(
         batch.is_ok(),
         "t4a-desc refused jobs prepare_jobs accepted: {batch:?}"
     );
-    let Ok(batch) = batch else {
-        return Vec::new();
-    };
+    batch.ok()
+}
+
+fn batched_runs(
+    batch: &GemmBatch,
+    jobs: &[GroupedGemmJob],
+    sorted: &[PreparedJob],
+) -> Vec<GemmRun> {
     let nonempty = &sorted[..sorted.partition_point(|job| job.meta.out_len != 0)];
     let batched = |run: &&GemmRun| {
         let first = &jobs[run.first];
@@ -2651,6 +2777,10 @@ fn child_index(job: usize, index: usize) -> Result<u32> {
 
 fn spec(dims: &[usize], strides: &[isize], op: Op) -> tcontract::Result<OperandSpec> {
     Ok(OperandSpec::new(LayoutSpec::new(dims, strides, 0)?).with_op(op))
+}
+
+fn fused_unavailable(reason: &'static str) -> Error {
+    grouped(GroupedError::FusedUnavailable { reason })
 }
 
 fn grouped(source: GroupedError) -> Error {
