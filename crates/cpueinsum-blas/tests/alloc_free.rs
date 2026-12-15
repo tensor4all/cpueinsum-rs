@@ -148,9 +148,16 @@ fn vendor_plan_construction_reuses_group_order_storage() {
         "order storage is inline, so a multi-axis group adds nothing"
     );
     for (count, native, vendor) in groups {
-        assert!(
-            native <= 4,
-            "one geometry: compact jobs, geometry table, child buffer and the child's Arc"
+        // One child plus a fixed set of descriptor and summary tables; a single
+        // job forms no strided run, and an empty group builds nothing.
+        let expected = match count {
+            0 => 0,
+            1 => 13,
+            _ => 14,
+        };
+        assert_eq!(
+            native, expected,
+            "one geometry: bounded metadata, summary tables and one child"
         );
         // #52: the vendor route prepares its own jobs instead of the native
         // children. Since #79 each native child is its own `Arc`, so the vendor
