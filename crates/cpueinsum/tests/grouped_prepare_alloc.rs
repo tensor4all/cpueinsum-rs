@@ -75,8 +75,9 @@ fn one_child_per_distinct_geometry_keeps_allocation_requests_constant() {
     // Per child since #79: the `Arc`'s two reference counts plus the pointer
     // the child vector now stores where the plan used to sit inline.
     let arc = 3 * std::mem::size_of::<usize>();
-    // Includes the temporary GEMM descriptor and run tables for the summary.
-    let per_job = 224;
+    // Compact GEMM descriptor, run table and summary work entry per extra job:
+    // measured 210 bytes at 5 jobs and 202 at 17.
+    let per_job = 210;
     let mut shared = Vec::new();
     let mut distinct = Vec::new();
     for count in [1usize, 5, 17] {
@@ -104,8 +105,10 @@ fn one_child_per_distinct_geometry_keeps_allocation_requests_constant() {
 
     let (_, (_, shared_one)) = shared[0];
     for (count, (calls, bytes)) in &shared {
-        // One child plus a bounded number of descriptor/summary tables.
-        assert!(*calls <= 14, "shared geometry, {count} jobs");
+        // One child plus a fixed set of descriptor and summary tables. A single
+        // job forms no strided run, so it allocates one request fewer.
+        let expected = if *count == 1 { 13 } else { 14 };
+        assert_eq!(*calls, expected, "shared geometry, {count} jobs");
         assert!(
             *bytes <= shared_one + per_job * (count - 1),
             "one child plus compact metadata, {count} jobs: {bytes} bytes"
@@ -121,11 +124,17 @@ fn one_child_per_distinct_geometry_keeps_allocation_requests_constant() {
     }
     for (count, (calls, bytes)) in &distinct {
         // The pre-#79 bound `3 + count` (each distinct child may allocate its
-        // own plan internals) plus one `Arc` per distinct child.
-        assert!(
-            *calls <= 12 + count + count,
-            "distinct geometry, {count} jobs: {calls} requests"
-        );
+        // own plan internals) plus one `Arc` per distinct child, plus the fixed
+        // summary tables of 10 requests. The per-child internals come from
+        // tcontract and depend on the geometry, so the totals are pinned for
+        // these fixed inputs.
+        let expected = match count {
+            1 => 13,
+            5 => 20,
+            17 => 38,
+            other => panic!("unmeasured job count {other}"),
+        };
+        assert_eq!(*calls, expected, "distinct geometry, {count} jobs");
         assert!(
             *bytes >= child * count,
             "a distinct geometry still owns its child, {count} jobs: {bytes} bytes"

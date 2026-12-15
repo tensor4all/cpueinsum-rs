@@ -411,3 +411,58 @@ fn fused_matches_auto_and_checks_before_writing() {
         Err(Error::Grouped(GroupedError::FusedUnavailable { .. }))
     ));
 }
+
+#[test]
+fn per_job_execution_ignores_the_strided_run_partition() {
+    // Eight jobs of one geometry form one strided run under `Auto`.
+    let jobs: Vec<_> = (0..8)
+        .map(|i| GroupedGemmJob::new(4 * i, 4 * i, 4 * i, 2, 2, 2))
+        .collect();
+    let cfg = PlanConfig::default();
+    let batched =
+        GroupedPlan::<f64>::new_with_options(&jobs, [Op::Identity; 3], &cfg, runs_on()).unwrap();
+    assert_eq!(batched.strided_runs().len(), 1);
+    let per_job = GroupedPlan::<f64>::new_with_options(
+        &jobs,
+        [Op::Identity; 3],
+        &cfg,
+        runs_on().with_execution(GroupedExecution::PerJob),
+    )
+    .unwrap();
+    assert!(
+        per_job.strided_runs().is_empty(),
+        "a forced per-job route plans no run"
+    );
+    let value = |i: usize| ((i * 29 % 71) as f64) - 3.5;
+    let lhs: Vec<f64> = (0..per_job.required_lhs_len()).map(value).collect();
+    let rhs: Vec<f64> = (0..per_job.required_rhs_len())
+        .map(|i| value(i + 5))
+        .collect();
+    let empty = vec![0.0; per_job.required_out_len()];
+    // Bit-identical to the legacy per-job plan: the forced route is the same
+    // per-job execution, not the batched one.
+    let legacy = GroupedPlan::<f64>::new(&jobs, &cfg).unwrap();
+    let mut expected = empty.clone();
+    legacy
+        .execute_into(&mut Exec::serial(), 1.0, &lhs, &rhs, &mut expected)
+        .unwrap();
+    let mut out = empty.clone();
+    let route = per_job
+        .execute_into(&mut Exec::serial(), 1.0, &lhs, &rhs, &mut out)
+        .unwrap();
+    assert_eq!(route, GroupedRoute::Serial);
+    assert_eq!(
+        out.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+        expected.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+    );
+    let mut batched_out = empty;
+    batched
+        .execute_into(&mut Exec::serial(), 1.0, &lhs, &rhs, &mut batched_out)
+        .unwrap();
+    for (a, b) in batched_out.iter().zip(&out) {
+        assert!(
+            (a - b).abs() <= 1e-12 * a.abs().max(1.0),
+            "batched vs per job"
+        );
+    }
+}
