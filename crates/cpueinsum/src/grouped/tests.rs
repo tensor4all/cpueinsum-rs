@@ -603,14 +603,19 @@ where
 
 #[test]
 fn every_route_gives_the_same_bits_on_integer_fixtures() {
+    #[cfg(any(feature = "dtype-c64", feature = "dtype-c32"))]
     use num_complex::Complex;
+    #[cfg(feature = "dtype-f64")]
     routes_agree_bit_for_bit::<f64>(false, |v| v.0 as f64, |x| [x.to_bits(), 0]);
+    #[cfg(feature = "dtype-f32")]
     routes_agree_bit_for_bit::<f32>(false, |v| v.0 as f32, |x| [x.to_bits().into(), 0]);
+    #[cfg(feature = "dtype-c64")]
     routes_agree_bit_for_bit::<Complex<f64>>(
         true,
         |v| Complex::new(v.0 as f64, v.1 as f64),
         |x| [x.re.to_bits(), x.im.to_bits()],
     );
+    #[cfg(feature = "dtype-c32")]
     routes_agree_bit_for_bit::<Complex<f32>>(
         true,
         |v| Complex::new(v.0 as f32, v.1 as f32),
