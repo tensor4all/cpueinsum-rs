@@ -466,3 +466,286 @@ fn per_job_execution_ignores_the_strided_run_partition() {
         );
     }
 }
+
+/// Small integer-valued fixture shared by the route tests: a strided run of
+/// three 2x3x2 jobs, one 3x4x5 job, one 1x1x1 job and one job with an empty
+/// contraction, covering `out` exactly once from 0.
+fn route_fixture_jobs() -> [GroupedGemmJob; 6] {
+    [
+        GroupedGemmJob::new(0, 0, 0, 2, 3, 2),
+        GroupedGemmJob::new(6, 6, 4, 2, 3, 2),
+        GroupedGemmJob::new(12, 12, 8, 2, 3, 2),
+        GroupedGemmJob::new(18, 18, 12, 3, 4, 5),
+        GroupedGemmJob::new(0, 1, 27, 1, 1, 1),
+        GroupedGemmJob::new(0, 0, 28, 2, 0, 2),
+    ]
+}
+
+/// Every route a caller can ask for, by name.
+fn route_options() -> [(&'static str, GroupedOptions); 4] {
+    [
+        ("auto", GroupedOptions::default()),
+        ("auto+runs", runs_on()),
+        (
+            "per-job",
+            runs_on().with_execution(GroupedExecution::PerJob),
+        ),
+        ("fused", runs_on().with_execution(GroupedExecution::Fused)),
+    ]
+}
+
+/// Exact column-major reference `alpha * A * B + beta * C0` in integer
+/// complex arithmetic: `(re, im)` pairs, `im` zero for real fixtures.
+fn integer_reference(
+    jobs: &[GroupedGemmJob],
+    alpha: (i64, i64),
+    lhs: &[(i64, i64)],
+    rhs: &[(i64, i64)],
+    beta: (i64, i64),
+    initial: &[(i64, i64)],
+) -> Vec<(i64, i64)> {
+    let mul = |a: (i64, i64), b: (i64, i64)| (a.0 * b.0 - a.1 * b.1, a.0 * b.1 + a.1 * b.0);
+    let add = |a: (i64, i64), b: (i64, i64)| (a.0 + b.0, a.1 + b.1);
+    let mut out = initial.to_vec();
+    for job in jobs {
+        let (m, k, n) = (job.rows, job.contracted, job.cols);
+        for c in 0..n {
+            for r in 0..m {
+                let mut sum = (0, 0);
+                for l in 0..k {
+                    let a = lhs[job.lhs_offset + r + m * l];
+                    let b = rhs[job.rhs_offset + l + k * c];
+                    sum = add(sum, mul(a, b));
+                }
+                let o = job.out_offset + r + m * c;
+                out[o] = add(mul(alpha, sum), mul(beta, initial[o]));
+            }
+        }
+    }
+    out
+}
+
+fn routes_agree_bit_for_bit<T>(complex: bool, make: fn((i64, i64)) -> T, bits: fn(&T) -> [u64; 2])
+where
+    T: Scalar + Copy + PartialEq + core::fmt::Debug,
+{
+    let jobs = route_fixture_jobs();
+    let cfg = PlanConfig::default();
+    let im = |v: i64| if complex { v } else { 0 };
+    let lhs: Vec<(i64, i64)> = (0..30)
+        .map(|i| ((i * 7 % 11) - 5, im((i * 3 % 5) - 2)))
+        .collect();
+    let rhs: Vec<(i64, i64)> = (0..38)
+        .map(|i| ((i * 5 % 9) - 4, im((i * 2 % 7) - 3)))
+        .collect();
+    let initial: Vec<(i64, i64)> = (0..32)
+        .map(|i| ((i * 3 % 7) - 3, im((i % 4) - 1)))
+        .collect();
+    let (alpha, beta) = ((2, im(-1)), (-3, im(1)));
+    let accum = integer_reference(&jobs, alpha, &lhs, &rhs, beta, &initial);
+    let into = integer_reference(&jobs, alpha, &lhs, &rhs, (0, 0), &initial);
+    let to_t = |v: &[(i64, i64)]| v.iter().copied().map(make).collect::<Vec<T>>();
+    let (lhs, rhs, initial) = (to_t(&lhs), to_t(&rhs), to_t(&initial));
+    let (alpha, beta) = (make(alpha), make(beta));
+    let to_bits = |v: &[T]| v.iter().map(bits).collect::<Vec<_>>();
+    // Values are exact integers, so every route must equal the reference by
+    // value; the signs of zeros (`beta * 0` with negative `beta`) are not
+    // fixed by an integer reference, so bits are pinned route against route.
+    let expected = [to_t(&into), to_t(&accum)];
+    let mut baseline: Option<[Vec<[u64; 2]>; 3]> = None;
+
+    let thread_pool = threadteam::Pool::builder().threads(4).build().unwrap();
+    let pool = crate::Pool::borrow(&thread_pool);
+    for (name, options) in route_options() {
+        let plan =
+            GroupedPlan::<T>::new_with_options(&jobs, [Op::Identity; 3], &cfg, options).unwrap();
+        assert_eq!(plan.required_lhs_len(), 30, "{name}");
+        assert_eq!(plan.required_rhs_len(), 38, "{name}");
+        assert_eq!(plan.required_out_len(), 32, "{name}");
+        assert_eq!(
+            plan.strided_runs().len(),
+            usize::from(name == "auto+runs"),
+            "{name}"
+        );
+        for threads in [1, 4] {
+            let mut exec = if threads == 1 {
+                Exec::serial()
+            } else {
+                Exec::new(&pool, threads).unwrap()
+            };
+            let mut into = initial.clone();
+            let route = plan
+                .execute_into(&mut exec, alpha, &lhs, &rhs, &mut into)
+                .unwrap();
+            assert_eq!(
+                matches!(route, GroupedRoute::Fused(_)),
+                name == "fused",
+                "{name}: {route:?}"
+            );
+            assert_eq!(into, expected[0], "{name} into, {threads} threads");
+            let mut accum = initial.clone();
+            plan.execute_into_accum(&mut exec, alpha, &lhs, &rhs, beta, &mut accum)
+                .unwrap();
+            assert_eq!(accum, expected[1], "{name} accum, {threads} threads");
+            let mut storage = [MaybeUninit::<T>::uninit(); 32];
+            let (fresh, _) = plan
+                .execute_uninit(&mut exec, alpha, &lhs, &rhs, T::default(), &mut storage)
+                .unwrap();
+            assert_eq!(*fresh, *expected[0], "{name} uninit, {threads} threads");
+            let got = [to_bits(&into), to_bits(&accum), to_bits(fresh)];
+            match &baseline {
+                None => baseline = Some(got),
+                Some(first) => assert_eq!(&got, first, "{name} bits, {threads} threads"),
+            }
+        }
+    }
+}
+
+#[test]
+fn every_route_gives_the_same_bits_on_integer_fixtures() {
+    #[cfg(any(feature = "dtype-c64", feature = "dtype-c32"))]
+    use num_complex::Complex;
+    #[cfg(feature = "dtype-f64")]
+    routes_agree_bit_for_bit::<f64>(false, |v| v.0 as f64, |x| [x.to_bits(), 0]);
+    #[cfg(feature = "dtype-f32")]
+    routes_agree_bit_for_bit::<f32>(false, |v| v.0 as f32, |x| [x.to_bits().into(), 0]);
+    #[cfg(feature = "dtype-c64")]
+    routes_agree_bit_for_bit::<Complex<f64>>(
+        true,
+        |v| Complex::new(v.0 as f64, v.1 as f64),
+        |x| [x.re.to_bits(), x.im.to_bits()],
+    );
+    #[cfg(feature = "dtype-c32")]
+    routes_agree_bit_for_bit::<Complex<f32>>(
+        true,
+        |v| Complex::new(v.0 as f32, v.1 as f32),
+        |x| [x.re.to_bits().into(), x.im.to_bits().into()],
+    );
+}
+
+#[test]
+fn a_forced_fused_route_the_plan_cannot_serve_is_refused_at_preparation() {
+    let jobs = route_fixture_jobs();
+    let cfg = PlanConfig::default();
+    let fused = GroupedOptions::default().with_execution(GroupedExecution::Fused);
+    let unavailable = |reason| Some(GroupedError::FusedUnavailable { reason });
+    // Any conjugated operand: the fused descriptor carries identity ops only.
+    for slot in 0..3 {
+        let mut ops = [Op::Identity; 3];
+        ops[slot] = Op::Conjugate;
+        let plan =
+            GroupedPlan::<num_complex::Complex<f64>>::new_with_options(&jobs, ops, &cfg, fused);
+        assert_eq!(
+            grouped_err(plan),
+            unavailable("caller-supplied children or non-identity ops"),
+            "op slot {slot}"
+        );
+        // The per-job route serves the same request.
+        let per_job = GroupedOptions::default().with_execution(GroupedExecution::PerJob);
+        GroupedPlan::<num_complex::Complex<f64>>::new_with_options(&jobs, ops, &cfg, per_job)
+            .unwrap();
+    }
+    // Caller-supplied children: refused before the callback is ever asked.
+    let prepared = GroupedPlan::<f64>::prepare_jobs_with(&jobs, fused).unwrap();
+    let mut asked = 0;
+    let plan = GroupedPlan::<f64>::from_prepared_with(prepared, [Op::Identity; 3], &cfg, |key| {
+        asked += 1;
+        key.build().map(Arc::new)
+    });
+    assert_eq!(
+        grouped_err(plan),
+        unavailable("caller-supplied children or non-identity ops")
+    );
+    assert_eq!(asked, 0);
+    // A caller partition: tcontract's fused executor claims its own work.
+    let partitioned = PlanConfig {
+        partition: Some(tcontract::Partition::StaticGrid {
+            pin: None,
+            align_c_lines: false,
+        }),
+        ..PlanConfig::default()
+    };
+    assert!(matches!(
+        GroupedPlan::<f64>::new_with_options(&jobs, [Op::Identity; 3], &partitioned, fused),
+        Err(Error::Contract {
+            step: 0,
+            source: tcontract::Error::Config(_)
+        })
+    ));
+}
+
+#[test]
+fn refused_calls_leave_the_output_untouched_on_every_route() {
+    let jobs = route_fixture_jobs();
+    let cfg = PlanConfig::default();
+    let (lhs, rhs) = ([1.0; 30], [1.0; 38]);
+    let sentinel = [7.0; 32];
+    for (name, options) in route_options() {
+        let plan =
+            GroupedPlan::<f64>::new_with_options(&jobs, [Op::Identity; 3], &cfg, options).unwrap();
+        let mut exec = Exec::serial();
+        let mut out = sentinel;
+        // Lowest original job id whose range leaves the short buffer.
+        assert_eq!(
+            grouped_err(plan.execute_into(&mut exec, 1.0, &lhs[..29], &rhs, &mut out)),
+            Some(GroupedError::Bounds {
+                job: 3,
+                operand: GroupedOperand::Lhs,
+                end: 30,
+                available: 29,
+            }),
+            "{name}"
+        );
+        assert_eq!(
+            grouped_err(plan.execute_into_accum(&mut exec, 1.0, &lhs, &rhs[..37], 2.0, &mut out)),
+            Some(GroupedError::Bounds {
+                job: 3,
+                operand: GroupedOperand::Rhs,
+                end: 38,
+                available: 37,
+            }),
+            "{name}"
+        );
+        assert_eq!(
+            grouped_err(plan.execute_into(&mut exec, 1.0, &lhs, &rhs, &mut out[..31])),
+            Some(GroupedError::Bounds {
+                job: 5,
+                operand: GroupedOperand::Output,
+                end: 32,
+                available: 31,
+            }),
+            "{name}"
+        );
+        assert_eq!(out, sentinel, "{name}");
+        // Fresh-output refusals: `MaybeUninit` storage cannot be read back
+        // under `forbid(unsafe_code)`, so the typed error is what is pinned;
+        // both rules are checked before the first write (see `execute_uninit`).
+        let mut storage = [MaybeUninit::<f64>::uninit(); 32];
+        assert_eq!(
+            grouped_err(
+                plan.execute_uninit(&mut exec, 1.0, &lhs, &rhs, 1.0, &mut storage)
+                    .map(|_| ())
+            ),
+            Some(GroupedError::NonzeroBeta),
+            "{name}"
+        );
+        let mut longer = [MaybeUninit::<f64>::uninit(); 33];
+        assert_eq!(
+            grouped_err(
+                plan.execute_uninit(&mut exec, 1.0, &lhs, &rhs, 0.0, &mut longer)
+                    .map(|_| ())
+            ),
+            Some(GroupedError::FreshCoverage),
+            "{name}"
+        );
+    }
+}
+
+/// The grouped error of a refused call; panics on success or another error.
+fn grouped_err<T>(result: Result<T>) -> Option<GroupedError> {
+    match result {
+        Ok(_) => None,
+        Err(Error::Grouped(error)) => Some(error),
+        Err(other) => panic!("expected a grouped error, got {other:?}"),
+    }
+}

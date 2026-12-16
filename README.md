@@ -93,6 +93,35 @@ outside such a run keep the per-job route. On Zen 5 it wins for small jobs at
 one thread and up to 16³ at eight, and loses at 32³ on eight threads (see the
 [measurements](docs/worklogs/2026-11-23-strided-runs.md)).
 
+### Grouped kernel routes
+
+`GroupedOptions::with_execution` fixes the kernel route when the plan is built
+(cpueinsum-rs#80). It is separate from the `Exec` batch policy, which only
+places lanes.
+
+- `GroupedExecution::Auto` (the default) is today's route: one child per job,
+  or per strided run when those are enabled, with lanes placed as above. A
+  fitted route table, one row per host class, would let `Auto` pick a route
+  from the prepare-time `GroupedSummary`. No such row exists for any host yet
+  (the timings are tensor4all/cpueinsum-benchmark#18), so `Auto` keeps the
+  per-job behaviour and never picks `Fused` on its own.
+- `GroupedExecution::PerJob` forces one child per job and plans no strided
+  run. Use it to pin the legacy route, for example as a reference.
+- `GroupedExecution::Fused` runs the whole batch as one tcontract
+  `FusedGemmPlan`, which schedules its own work list over the call's threads
+  and reports `GroupedRoute::Fused`. It needs identity ops, built-in children
+  (not `from_prepared_with`) and a `PlanConfig` without a `partition`. A plan
+  that does not meet these is refused when it is built, with
+  `GroupedError::FusedUnavailable` or a tcontract config error, so no output is
+  ever written.
+
+Every route computes the same products. On integer-valued inputs, where every
+sum is exact, they agree bit for bit; the unit tests in `grouped/tests.rs`
+check this for all four scalar types. On other inputs they agree to rounding.
+No route is claimed to be faster here; the
+[decision record](docs/worklogs/grouped-auto-route.md) explains why `Auto`
+does not choose yet.
+
 The shared-input overwrite/accumulation example lives in
 [`GroupedPlan`'s executable rustdoc](crates/cpueinsum/src/grouped.rs), checked
 with `cargo test -p cpueinsum --doc`; there is no duplicate snippet to drift.
