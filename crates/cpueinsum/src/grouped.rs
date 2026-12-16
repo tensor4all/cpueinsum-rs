@@ -266,14 +266,70 @@ pub struct GroupedOptions {
 }
 
 /// Kernel route chosen at preparation, independent of [`BatchStrategy`].
+///
+/// The route is fixed when the plan is built. A forced route the plan cannot
+/// serve fails construction with [`GroupedError::FusedUnavailable`] or
+/// [`Error::Contract`], so no output buffer is ever touched by it. Every route
+/// computes the same products; on integer-valued inputs whose sums are exact
+/// they agree bit for bit, otherwise they agree to rounding (the routes may
+/// use different kernels and summation orders).
+///
+/// # Examples
+///
+/// ```
+/// use cpueinsum::tcontract::{api::Op, PlanConfig};
+/// use cpueinsum::{
+///     Error, Exec, GroupedError, GroupedExecution, GroupedGemmJob, GroupedOptions,
+///     GroupedPlan, GroupedRoute,
+/// };
+/// let jobs = [GroupedGemmJob::new(0, 0, 0, 1, 1, 1)];
+/// let cfg = PlanConfig::default();
+/// let fused = GroupedOptions::default().with_execution(GroupedExecution::Fused);
+/// let plan = GroupedPlan::<f64>::new_with_options(&jobs, [Op::Identity; 3], &cfg, fused)?;
+/// let mut out = [0.0];
+/// let route = plan.execute_into(&mut Exec::serial(), 1.0, &[3.0], &[4.0], &mut out)?;
+/// assert!(matches!(route, GroupedRoute::Fused(_)));
+/// assert_eq!(out, [12.0]);
+/// // Conjugated operands are not a fused route: refused at preparation.
+/// let refused = GroupedPlan::<f64>::new_with_options(&jobs, [Op::Conjugate; 3], &cfg, fused);
+/// assert!(matches!(refused, Err(Error::Grouped(GroupedError::FusedUnavailable { .. }))));
+/// # Ok::<(), cpueinsum::Error>(())
+/// ```
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum GroupedExecution {
-    /// Keep the existing route; fitted selection awaits tensor4all/cpueinsum-benchmark#18 timings.
+    /// Keep today's route: one child execution per job, or per batched strided
+    /// run when [`GroupedOptions::with_strided_runs`] is set, with lanes placed
+    /// by the call's [`BatchStrategy`]. No fitted route table exists yet
+    /// (tensor4all/cpueinsum-benchmark#18), so `Auto` never selects
+    /// [`Self::Fused`]; the [`GroupedSummary`] is recorded for that future
+    /// choice.
     #[default]
     Auto,
-    /// Execute one child per job, without strided-run batching.
+    /// Execute one child per job, as `Auto` does without strided runs.
+    /// [`GroupedOptions::with_strided_runs`] is ignored: no run is planned.
+    /// Accepts every plan `Auto` accepts.
     PerJob,
-    /// Force tcontract's fused executor (identity ops and built-in plans only).
+    /// Execute the whole batch through one `tcontract::FusedGemmPlan`, built at
+    /// preparation from the batch's GEMM descriptor: one packed resolution per
+    /// distinct geometry and a single work list that tcontract schedules over
+    /// the call's threads itself. Calls report
+    /// [`GroupedRoute::Fused`] with tcontract's execution route; the lane
+    /// placement of [`BatchStrategy`] and strided runs do not apply.
+    ///
+    /// Restrictions, each refused when the plan is built, before any call:
+    ///
+    /// - all three ops must be [`Op::Identity`], otherwise
+    ///   [`GroupedError::FusedUnavailable`];
+    /// - children come from tcontract, so [`GroupedPlan::from_prepared_with`]
+    ///   (caller-supplied child plans) is refused with
+    ///   [`GroupedError::FusedUnavailable`];
+    /// - [`PlanConfig`] must leave `partition` as `None` (the fused executor
+    ///   claims its own work), otherwise [`Error::Contract`] with tcontract's
+    ///   configuration error.
+    ///
+    /// At call time the shared-buffer bounds, and for
+    /// [`GroupedPlan::execute_uninit`] the `beta = 0` and exact-coverage rules,
+    /// are checked before the first write, as on the per-job route.
     Fused,
 }
 
