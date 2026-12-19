@@ -17,7 +17,7 @@ repository = "https://github.com/tensor4all/cpueinsum-rs"
 
 [workspace.dependencies]
 # The tcontract 0.22.0 stack (tcontract-exec 0.17.0, tcontract-kernel 0.18.0,
-# strided 0.18, threadteam 0.6), from the registry. tcontract and tcontract-kernel
+# strided 0.18, threadteam 0.7), from the registry. tcontract and tcontract-kernel
 # keep their `dtype-*` kernel families opt-in here; the crates that use them
 # forward them. 0.20 / 0.18 are the releases whose elementwise hooks and kernel
 # dispatch are gated per dtype (tensor4all/tcontract-rs#245), so a one-dtype
@@ -41,7 +41,7 @@ tcontract-capi = { git = "https://github.com/tensor4all/tcontract-rs.git", rev =
 # `StridedView` and `threadteam::Exec` stay single types across the graph.
 strided-basic = { version = "0.18.0", default-features = false }
 strided-view = "0.18.0"
-threadteam = "0.6.0"
+threadteam = "^0.7.3"
 # Default off so a member can trim the kernel families: cpueinsum-blas keeps all
 # four through its own defaults, while -capi/-bench/-replay ask for `dtype-all`
 # explicitly (one shared spelling of cpueinsum's full set) so this off default

@@ -10,6 +10,8 @@ release commits and their tags (`git tag -l 'cpueinsum-v*'`).
 
 ## [Unreleased]
 
+- Bump `threadteam` requirement from `0.6.0` to `^0.7.3`.
+
 ## [0.20.0] - 2026-12-12
 
 Released together: `cpueinsum` 0.20.0 and `cpueinsum-blas` 0.20.0, on the
