@@ -43,7 +43,9 @@ All cpueinsum references are to `crates/cpueinsum/src/` unless stated.
     `m`, `n`, `k`, `lda`, `ldb`, `ldc` — the full field set the issue asks
     about, with no per-job ops, scalar or `alpha`/`beta`;
   - `Trans` (`N`/`T`/`C`, `gemm/job.rs:21`) and `GemmOps { a, b }`
-    (`gemm/job.rs:46`), held once per `GemmBatch`, not per job;
+    (`gemm/job.rs:46`), the batch's `op(A)`/`op(B)` pair (cuBLAS's
+    `transa_array`/`transb_array` collapsed to one value), held once per
+    `GemmBatch`, not per job — there are no per-job `op_a`/`op_b` fields;
   - `GemmBatch` (`gemm/batch.rs:40`, constructed by `GemmBatch::new` `:183`):
     `new(ScalarKind, GemmOps, Vec<GemmJob>)` validates once before any write,
     with `required_len` `:315`, `check_lens` `:345`, `check_fresh_cover`
@@ -81,28 +83,39 @@ All cpueinsum references are to `crates/cpueinsum/src/` unless stated.
 | §1 Descriptor + validation (in `t4a-desc`) | Only `ScalarKind` and `gemm::{GemmJob,GemmBatch}`; `BlockSparseDesc` is explicitly not there yet (`t4a-desc/src/lib.rs:14-16`). | `BlockSparseDesc` fields: `num_modes`, `sections_per_mode`, flattened section extents, `non_zero_coordinates` (`num_modes × num_blocks`, caller order is block order), per-block element offset into one base buffer, optional per-block strides, scalar type. Checked validation: coordinate range, duplicate blocks, checked offset/stride arithmetic, footprints in buffer, pairwise disjoint **touched-element** sets (accept interleaved sector windows), every error naming the lowest offending block index. |
 | §2 Plan/execute, in-place C/D | `GroupedPlan` validates compact jobs and takes one `alpha`/`beta` for listed outputs only; `execute_uninit` requires exact fresh coverage (`grouped.rs:1501-1545`), not sparse gaps. No tensor descriptors, mode labels or segmentation checks. | `BlockSparsePlan::prepare(descA, modesA, descB, modesB, descD, modesD)` (structure only) and `execute(alpha, A, B, beta, C/D, exec)` with one descriptor/buffer for C and D. Typed errors for segmentation mismatch and bad descriptor/plan use; `BlockSparseError` re-export or wrapping. Semantics over D's pattern only: dropped out-of-pattern pairs; unreachable D blocks get `beta·C`; beta applied once per destination (first contribution), `beta=0` strong zero without reading old C; padding/outside elements untouched. `contracted_pattern` helper (option (a)). |
 | §3 Pair enumeration as hash join | `prepare_jobs_with` (`grouped.rs:1004`) consumes a caller-enumerated job list; no block coordinates. | Hash join on contracted-mode coordinates between A and B, projected through D's free coordinates with lookup in D's map; canonical per-D order (ascending A then B); visited-candidate accounting. |
-| §3 Matricization / packing | Jobs are compact only; `ChildKey` carries `lda/ldb/ldc` in anticipation (`grouped.rs:546-550`) but `GroupedGemmJob` has no strides/ops per job, and `GemmBatch` rejects overlapping C intervals conservatively (`gemm/batch.rs:183-270`). | Detect matrix view (offset, leading dimension, N/T) where possible; pack each referenced input block once per execute call; stage/scatter non-addressable or interleaved-element-disjoint D blocks through disjoint scratch without unsafe, so `GemmBatch` sees disjoint C intervals; include layout in child keys. |
+| §3 Matricization / packing | Jobs are compact only; `ChildKey` carries `lda/ldb/ldc` in anticipation (`grouped.rs:546-550`) but `GroupedGemmJob` has no strides/ops per job, `GroupedPlan` carries one ops triple for the whole plan, and `GemmBatch` rejects overlapping C intervals conservatively (`gemm/batch.rs:183-270`). | Detect matrix view (offset, leading dimension, N/T) where possible; pack each referenced input block once per execute call; stage/scatter non-addressable or interleaved-element-disjoint D blocks through disjoint scratch without unsafe, so `GemmBatch` sees disjoint C intervals; include layout and ops in child keys. Because N/T can differ per pair in one wave while `GemmBatch`/`GroupedPlan` hold one ops pair per batch, either extend grouped admission to per-job ops or split a wave by distinct `(N/T, N/T)` pairs (or pack transposed views to compact N); ops stay out of `t4a-desc`'s per-job fields. |
 | §3 GEMM waves, fixed order | Strided runs batch different outputs; no repeated-destination waves or K merging. | Order-contribution waves (wave *w* = *w*-th pair per D; wave 0 applies `beta`, later `beta=1`) reusing prepared `GroupedPlan` children, no second GEMM engine. Default: merge a D block's tiles into one larger GEMM when both operands admit a common-stride larger K view in the same tile order (maintainer acceptance condition); waves remain the ragged fallback. Lowering choice independent of thread width. |
 | §3 Structure report | `GroupedSummary` (`grouped.rs:338`) reports job work, not pairs/waves/packing. | `structure()`: pair count, wave count, packed bytes, jobs and estimated M×K×N work per wave (plus per-wave work to expose skewed later waves). |
 
 ### Chosen CPU lowering route
 
-The CPU lowering is one existing `GroupedPlan` execution per wave (wave *w*
-holds the *w*-th contribution of every D block), reusing the existing grouped
-execution path and adding no second GEMM engine. `BlockSparsePlan` owns only
+The CPU lowering reuses the existing `GroupedPlan` execution path and adds no
+second GEMM engine: each wave (wave *w* holds the *w*-th contribution of every D
+block) is admitted to the grouped path, as one `GroupedPlan` call if all its
+jobs share ops or, because `GemmOps` is per batch in `t4a-desc` and per plan in
+`GroupedPlan`, one call per distinct `(op_a, op_b)` pair in the wave (or one
+call after packing transposed views to compact N). `BlockSparsePlan` owns only
 structure; each wave is admitted to the existing grouped path. Today
-`GroupedGemmJob`/`ChildKey` are compact, so S2 adds the internal
-grouped-admission seam for per-job `lda/ldb/ldc` and per-wave `GemmOps`, or
-packs that pair into compact scratch when a block is not a matrix view. Blocks
-that cannot be read in place through `lda/ldb/ldc` are packed once per execute
-call; D blocks whose physical C intervals overlap despite touched-element
-disjointness are staged through disjoint scratch and scattered back, leaving
-padding/outside elements untouched, and no `unsafe` is used. Scratch is leased
-from the existing `Exec` workspace provider (`ArenaProvider`) so the plan
-stores no buffers or executors and warm replay allocates nothing. Default K
-merging coalesces a D block's contracted tiles into one larger GEMM only when
-both operands admit the common-stride larger K view; otherwise the ordered
-waves remain. The merge-vs-wave lowering is fixed at prepare time and
+`GroupedGemmJob`/`ChildKey` are compact and `GroupedPlan` carries one ops triple
+per plan, so S2 adds the internal grouped-admission seam for per-job
+`lda/ldb/ldc` and per-job `GemmOps` (or partitions by ops, or packs), and packs
+a pair into compact scratch when a block is not a matrix view. Blocks that
+cannot be read in place through `lda/ldb/ldc` are packed once per execute call;
+D blocks whose physical C intervals overlap despite touched-element disjointness
+are staged through disjoint scratch and scattered back, leaving padding/outside
+elements untouched, and no `unsafe` is used. Typed scratch is caller-owned:
+`Exec::workspace()` returns a sealed `&dyn WorkspaceProvider` whose only
+methods lend tcontract's internal byte workspaces (`with_worker`, `take_team`,
+`trim`), not typed `[T]` packing/staging slices, while cpueinsum's existing
+typed scratch is the caller's `Scratch<T>` (`EinsumPlan::execute_into`). S2
+therefore takes a caller-supplied `&mut Scratch<T>` (recommended:
+`execute_with_scratch`, or a scratch argument on `execute`; this amends the
+proposed surface and is flagged in §5 for confirmation) so the plan stores no
+buffers or executors and warm replay allocates nothing; if the approved
+`execute` signature is kept unchanged, packing/staging allocates per call.
+Default K merging coalesces a D block's contracted tiles into one larger GEMM
+only when both operands admit the common-stride larger K view; otherwise the
+ordered waves remain. The merge-vs-wave lowering is fixed at prepare time and
 independent of thread count.
 
 ## 3. Ordered implementation slices
@@ -140,9 +153,12 @@ each slice can actually run.
    Pack each reused input block once per execute call; direct views in place;
    stage/scatter D blocks whose physical C intervals overlap (GemmBatch
    rejects them conservatively) through disjoint scratch rather than unsafe;
-   merge K by default for common-stride tiles and emit ordered waves for
-   ragged cases; reuse prepared `GroupedPlan` children; fixed accumulation
-   order; scratch leased from the `Exec` workspace provider. Tests: one merged
+   handle mixed N/T jobs in a wave by per-job ops admission, splitting the wave
+   by ops pair, or packing transposed views to compact N; merge K by default for
+   common-stride tiles and emit ordered waves for ragged cases; reuse prepared
+   `GroupedPlan` children; fixed accumulation order; take packing/staging
+   scratch from a caller-supplied `Scratch<T>` (no typed scratch lease exists on
+   `Exec`'s sealed workspace provider). Tests: one merged
    job for mergeable D and multiple ordered waves for ragged D; in-place `D=C`
    with nontrivial `beta`; unreachable D gets `beta·C`; `beta=0` with NaN
    sentinel in C neither reads C nor propagates; out-of-pattern/padding
@@ -214,7 +230,14 @@ each slice can actually run.
   adopt touched-element footprint disjointness, strong-zero `beta`, and
   default K merging when a D block's contracted sections share stride/tile
   order (stricter than #81's "optional optimization"); the plan follows those
-  decisions and keeps ragged waves as fallback. Sharing a plan across threads
-  requires confirming `BlockSparsePlan` (wrapping `GroupedPlan`, which has a
-  `Mutex<LaneCache>`) is `Send + Sync` and that workspace-backed scratch from
-  `Exec` keeps warm replay allocation-free without adding a second data store.
+  decisions and keeps ragged waves as fallback. **Scratch API decision.**
+  `Exec`'s `WorkspaceProvider` is sealed and lends only tcontract's internal
+  byte buffers, not typed packing/staging slices, so the approved
+  `execute(..., exec)` signature cannot get allocation-free staging from it.
+  Recommended resolution: add a caller-owned `Scratch<T>` parameter (or an
+  `execute_with_scratch` method) in S2; otherwise per-call staging allocations
+  must be accepted. This changes the proposed surface and needs maintainer
+  confirmation. Sharing a plan across threads requires confirming
+  `BlockSparsePlan` (wrapping `GroupedPlan`, which has a `Mutex<LaneCache>`) is
+  `Send + Sync` and that caller-supplied scratch keeps warm replay
+  allocation-free without adding a second data store.
