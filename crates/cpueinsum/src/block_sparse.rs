@@ -74,6 +74,12 @@ impl<T: Scalar> BlockSparsePlan<T> {
                 return Err(Error::Segmentation(mode));
             }
         }
+        if d.num_blocks() == 0 {
+            return Ok(Self {
+                pairs: Vec::new(),
+                scalar: PhantomData,
+            });
+        }
         let destinations: HashMap<_, _> = (0..d.num_blocks())
             .map(|i| (d.block_coords(i), i))
             .collect();
@@ -138,6 +144,34 @@ fn axes(modes: &[i32], operand: &'static str) -> Result<HashMap<i32, usize>, Err
     Ok(axes)
 }
 
+trait VisitObserver {
+    fn on_insert(&mut self) {}
+    fn on_probe(&mut self) {}
+    fn on_candidate(&mut self) {}
+}
+
+struct NoObserver;
+
+impl VisitObserver for NoObserver {}
+
+#[cfg(test)]
+struct VisitCounts([u128; 3]);
+
+#[cfg(test)]
+impl VisitObserver for VisitCounts {
+    fn on_insert(&mut self) {
+        self.0[0] += 1;
+    }
+
+    fn on_probe(&mut self) {
+        self.0[1] += 1;
+    }
+
+    fn on_candidate(&mut self) {
+        self.0[2] += 1;
+    }
+}
+
 enum Source {
     A(usize),
     B(usize),
@@ -197,14 +231,35 @@ impl Join {
         &self,
         a: &BlockSparseDesc,
         b: &BlockSparseDesc,
-        mut pair: impl FnMut(usize, usize, &[usize]),
-    ) -> [usize; 3] {
+        pair: impl FnMut(usize, usize, &[usize]),
+    ) {
+        self.visit_with(a, b, &mut NoObserver, pair);
+    }
+
+    #[cfg(test)]
+    fn visit_counted(
+        &self,
+        a: &BlockSparseDesc,
+        b: &BlockSparseDesc,
+        pair: impl FnMut(usize, usize, &[usize]),
+    ) -> [u128; 3] {
         // Counts inserts, probes and candidate visits before D filtering.
-        let mut visits = [0; 3];
+        let mut counts = VisitCounts([0; 3]);
+        self.visit_with(a, b, &mut counts, pair);
+        counts.0
+    }
+
+    fn visit_with(
+        &self,
+        a: &BlockSparseDesc,
+        b: &BlockSparseDesc,
+        observer: &mut impl VisitObserver,
+        mut pair: impl FnMut(usize, usize, &[usize]),
+    ) {
         let mut buckets: HashMap<Vec<usize>, Vec<usize>> = HashMap::new();
         let mut key = Vec::with_capacity(self.shared.len());
         for bi in 0..b.num_blocks() {
-            visits[0] += 1;
+            observer.on_insert();
             key.clear();
             key.extend(
                 self.shared
@@ -219,13 +274,13 @@ impl Join {
         }
         let mut coords = Vec::with_capacity(self.output.len());
         for ai in 0..a.num_blocks() {
-            visits[1] += 1;
+            observer.on_probe();
             let ac = a.block_coords(ai);
             key.clear();
             key.extend(self.shared.iter().map(|&(axis, _)| ac[axis]));
             if let Some(bucket) = buckets.get(key.as_slice()) {
                 for &bi in bucket {
-                    visits[2] += 1;
+                    observer.on_candidate();
                     let bc = b.block_coords(bi);
                     coords.clear();
                     coords.extend(self.output.iter().map(|axis| match *axis {
@@ -236,7 +291,6 @@ impl Join {
                 }
             }
         }
-        visits
     }
 }
 
