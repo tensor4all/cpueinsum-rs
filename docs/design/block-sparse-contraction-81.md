@@ -103,17 +103,13 @@ a pair into compact scratch when a block is not a matrix view. Blocks that
 cannot be read in place through `lda/ldb/ldc` are packed once per execute call;
 D blocks whose physical C intervals overlap despite touched-element disjointness
 are staged through disjoint scratch and scattered back, leaving padding/outside
-elements untouched, and no `unsafe` is used. Typed scratch is caller-owned:
-`Exec::workspace()` returns `Option<&dyn WorkspaceProvider>` (none on a serial
-context) and the provider is sealed; its only methods lend tcontract's
-internal byte workspaces (`with_worker`, `take_team`, `trim`), not typed `[T]`
-packing/staging slices, while cpueinsum's existing typed scratch is the
-caller's `Scratch<T>` (`EinsumPlan::execute_into`). S2 therefore takes a
-caller-supplied `&mut Scratch<T>` (preferred in the maintainer note on PR #120;
-the exact surface, `execute_with_scratch` or a scratch argument on `execute`,
-is settled before S2 implementation) so the plan stores no buffers or
-executors and warm replay allocates nothing; if the approved `execute`
-signature is kept unchanged, packing/staging allocates per call as a fallback.
+elements untouched, and no `unsafe` is used. Scratch is split from immutable structure: `BlockSparsePlan` is
+structure-only, and `BlockSparseRun` (minted by `plan.bind(exec, storage)`) owns
+the execution token and either caller-owned typed storage
+(`BlockSparseStorage::Caller`) or team-placed storage
+(`BlockSparseStorage::TeamLocal`, using `threadteam::PlacedBytes` from
+threadteam-rs#135). Warm replay allocates nothing; see
+`block-sparse-workspace-81.md` for the storage, ownership and placement design.
 Default K merging coalesces a D block's contracted tiles into one larger GEMM
 only when both operands admit the common-stride larger K view; otherwise the
 ordered waves remain. The merge-vs-wave lowering is fixed at prepare time and
@@ -147,25 +143,22 @@ each slice can actually run.
    patterns (enumeration-level checks against hand lists). `prepare` never
    grows D.
 3. **S2 — lowering, waves and in-place execution.** New
-   `crates/cpueinsum/src/block_sparse/matricize.rs` and
-   `crates/cpueinsum/src/block_sparse/lower.rs`; grouped admission/child-key
-   extensions in `crates/cpueinsum/src/grouped.rs`; public
-   `BlockSparsePlan::{prepare,execute,structure}` in `block_sparse/mod.rs`.
-   Pack each reused input block once per execute call; direct views in place;
-   stage/scatter D blocks whose physical C intervals overlap (GemmBatch
-   rejects them conservatively) through disjoint scratch rather than unsafe;
-   handle mixed N/T jobs in a wave by per-job ops admission, splitting the wave
-   by ops pair, or packing transposed views to compact N; merge K by default for
-   common-stride tiles and emit ordered waves for ragged cases; reuse prepared
-   `GroupedPlan` children; fixed accumulation order; take packing/staging
-   scratch from a caller-supplied `Scratch<T>` (no typed scratch lease exists on
-   `Exec`'s sealed workspace provider). Tests: one merged
-   job for mergeable D and multiple ordered waves for ragged D; in-place `D=C`
-   with nontrivial `beta`; unreachable D gets `beta·C`; `beta=0` with NaN
-   sentinel in C neither reads C nor propagates; out-of-pattern/padding
-   untouched; `alpha=0`/zero-extent section; mode permutations that need
-   packing and those that do not; missing input blocks; structure report
-   counts/work.
+   `crates/cpueinsum/src/block_sparse/{matricize,lower}.rs`; public
+   `BlockSparsePlan::{prepare,structure}` and `BlockSparseRun` via
+   `BlockSparsePlan::bind` in `block_sparse/mod.rs`. Pack each reused input block
+   once per execute call; direct packed views in place; stage/scatter
+   non-addressable D blocks through disjoint run scratch rather than unsafe;
+   pack remaining layouts to compact N (general `lda/ldb/ldc` and per-job ops
+   admission in `GroupedPlan` are deferred with the tcontract-rs#239 milestone);
+   merge K by default for equal positive tiles without batch axes and emit
+   ordered waves for ragged cases; reuse prepared `GroupedPlan` children; fixed
+   accumulation order; scratch through `BlockSparseStorage::{Caller,TeamLocal}`
+   as recorded in `block-sparse-workspace-81.md`. Tests: one merged job for
+   mergeable D and multiple ordered waves for ragged D; in-place `D=C` with
+   nontrivial `beta`; unreachable D gets `beta·C`; `beta=0` with NaN sentinel in
+   C neither reads C nor propagates; out-of-pattern/padding untouched;
+   `alpha=0`/zero-extent section; mode permutations that need packing and those
+   that do not; missing input blocks; structure report counts/work.
 4. **S3 — replay, dense reference and bitwise reproducibility.**
    `crates/cpueinsum/src/block_sparse/mod.rs` buffer/scratch validation and
    reusable plan state, plus `crates/cpueinsum/tests/block_sparse.rs`. Reuse a
