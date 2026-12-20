@@ -384,13 +384,29 @@ def main(argv: Sequence[str]) -> int:
     parser.add_argument("--family", required=True, type=int, help="t4a_cost::CpuClass family")
     parser.add_argument("--model", required=True, type=int, help="t4a_cost::CpuClass model")
     parser.add_argument("--cpus", required=True, type=int, help="t4a_cost::CpuClass logical CPUs")
-    parser.add_argument("--host-mhz", required=True, type=int, help="CPU MHz recorded on the measurement host")
-    parser.add_argument("--nproc", required=True, type=int, help="logical CPU count recorded on the measurement host")
+    parser.add_argument(
+        "--host-mhz",
+        required=True,
+        type=int,
+        help="nominal CPU clock in MHz supplied from the measurement host (boost off)",
+    )
+    parser.add_argument(
+        "--nproc",
+        required=True,
+        type=int,
+        help="logical CPU count supplied from the measurement host (must match --cpus)",
+    )
     parser.add_argument("--default-width", type=int, default=1, help="default width when caller omits hint")
     parser.add_argument("--emit-rust", action="store_true", help="emit Rust RouteTableRow source")
     args = parser.parse_args(argv)
     if args.host_mhz <= 0 or args.nproc <= 0:
         print("error: --host-mhz and --nproc must be positive", file=sys.stderr)
+        return 2
+    if args.nproc != args.cpus:
+        print(
+            f"error: --nproc ({args.nproc}) must equal --cpus ({args.cpus})",
+            file=sys.stderr,
+        )
         return 2
 
     data = load_exports(args.exports)
@@ -461,12 +477,13 @@ def main(argv: Sequence[str]) -> int:
             regret = (auto_ns / best_ns) - 1.0 if best_ns > 0 else 0.0
             regrets.append(regret)
             if regret > 0.10:
-                # The forced-route rows that replay timed ok are the eligibility
-                # signal: an absent forced row was refused/unavailable for this
-                # call, so Auto could not pick it there.
+                # Forced routes with an ok timed row for this call/width. An
+                # absent route means there is no ok timed row for this route at
+                # this call/width (refused, failed, or not replayed), so Auto
+                # could not select it in this evaluation.
                 eligible = ",".join(
                     route for route in ("fused", "strided_runs") if route in rmap
-                ) or "none"
+                )
                 over_10pct.append(
                     (cid, width, chosen, best_route, auto_ns, best_ns, regret, eligible)
                 )

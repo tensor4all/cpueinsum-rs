@@ -62,9 +62,12 @@ kernel-route selection.
    ```
    The fitter prints the provenance line it puts into each row
    (`host`, `cpu_mhz`, `nproc`, `corpus_digest`, `campaign_commit`) and, for
-   every call with >10% regret, the forced-route eligibility signal
-   (`eligible=fused,strided_runs`; a route absent from that list was refused or
-   unavailable on that call, so its forced replay row was skipped).
+   every call with >10% regret, the forced routes that had an `ok` timed row at
+   that call/width (`eligible=fused,strided_runs`; a route absent from that list
+   means there is no `ok` timed row for that route at that call/width, whether
+   refused, failed, or not replayed). `cpu_mhz` (nominal clock, boost off) and
+   `nproc` (checked to equal `--cpus`) are supplied at fit time from the
+   measurement host because `cpueinsum-replay export` does not record them.
 4. Check the emitted rows (including `corpus_digest`, `campaign_commit`,
    `host`, `cpu_mhz`, and `nproc`) into `FITTED_ROWS` in
    `crates/cpueinsum/src/grouped/route_select.rs`, and record the regret table
@@ -101,9 +104,11 @@ Measurement request for the bench lead (one cell = one `sbatch --exclusive`):
   revision whose replay rows and fitter provenance are being fitted; record its
   exact SHA as `--campaign-commit`).
 - **Conditions:** evo2 exclusive (`sbatch --exclusive`), performance governor,
-  boost off, quiet host; each cell records host, CPU MHz, `nproc`, and commit.
-  Fit with `benchmarks/issue80/fit_routes.py` using the recorded host
-  `CpuClass`, `--host-mhz`, `--nproc`, and `--emit-rust`.
+  boost off, quiet host. `cpueinsum-replay export` records `host_class`,
+  `campaign_commit`, and the capture metadata, not CPU MHz or `nproc`; supply
+  `cpu_mhz` (nominal clock) and `nproc` (must match `--cpus`) at fit time from
+  the measurement host via `--host-mhz` and `--nproc`, together with the host
+  `CpuClass` and `--emit-rust`.
 
 ## >10% regret list (Auto vs. best fixed route)
 
@@ -115,9 +120,11 @@ that call, with the forced-route eligibility signal from the timed rows:
 |---|---:|---|---|---:|---|---:|---:|---|
 | _none yet_ | | | | | | | | |
 
-Eligibility means the forced `fused` / `strided_runs` replay row timed `ok` for
-that call; a missing forced row was skipped as unavailable, so Auto could not
-select it. The fitter's output line format is
+Eligibility records only the measurable fact that there is an `ok` timed row
+for that forced route (`fused` / `strided_runs`) at that call/width; an absent
+route means there is no `ok` timed row for this route at this call/width
+(refused, failed, or not replayed), so Auto did not select it in this
+evaluation. The fitter's output line format is
 `>10%: call=... w=... auto=...(ns) best=...(ns) regret=...% eligible=...`.
 
 ## Why `FITTED_ROWS` is currently empty

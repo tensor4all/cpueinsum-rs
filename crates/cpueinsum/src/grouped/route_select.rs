@@ -3,7 +3,8 @@
 //! Each fitted row is plain data keyed by [`t4a_cost::CpuClass`] and
 //! [`tcontract::api::DType`], fitted offline from the `cpueinsum-benchmark#18`
 //! corpus timings using `benchmarks/issue80/fit_routes.py` and carrying its
-//! provenance (corpus digest, campaign commit, host description). Each route's
+//! provenance (corpus digest, campaign commit, host description, nominal
+//! `cpu_mhz`, and logical CPU count `nproc`). Each route's
 //! predicted time is evaluated through [`t4a_cost::ItemFit::item_time`] and
 //! [`t4a_cost::ItemTime::at`] at the prepare-time width, so the predictor is
 //! data, not hand-tuned code.
@@ -29,10 +30,10 @@ pub(crate) struct FitProvenance {
     /// Human-readable description of the host class.
     #[allow(dead_code)]
     pub host: &'static str,
-    /// CPU MHz recorded on the measurement host.
+    /// Nominal CPU clock in MHz on the measurement host (boost off).
     #[allow(dead_code)]
     pub cpu_mhz: u32,
-    /// Logical CPU count recorded on the measurement host.
+    /// Logical CPU count on the measurement host.
     #[allow(dead_code)]
     pub nproc: usize,
 }
