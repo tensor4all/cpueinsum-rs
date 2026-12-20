@@ -6,7 +6,7 @@ use std::sync::Arc;
 use tcontract::api::Op;
 use tcontract::{Plan, PlanConfig};
 
-use crate::grouped::{GroupedGemmJob, GroupedPlan};
+use crate::grouped::{GroupedGemmJob, GroupedPlan, GroupedRoute};
 use crate::{Error, Exec, Scalar};
 
 use super::{BlockSparseContractError, BlockSparseDesc, BlockSparsePlan};
@@ -153,6 +153,12 @@ pub(super) struct LayoutPlan<T: Scalar> {
     pub(super) unreachable_d: Vec<usize>,
     pub(super) merged: Vec<MergedPlan>,
     pub(super) waves: Vec<Vec<WavePlan<T>>>,
+}
+
+impl<T: Scalar> LayoutPlan<T> {
+    pub(super) fn wave_plan_count(&self) -> usize {
+        self.waves.iter().map(Vec::len).sum()
+    }
 }
 
 struct Axes {
@@ -793,10 +799,12 @@ impl<T: Scalar> BlockSparsePlan<T> {
         Ok((layout, structure))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn run_layout(
         &self,
         exec: &mut Exec<'_>,
         scratch: &mut [T],
+        routes: &mut Vec<GroupedRoute>,
         alpha: T,
         a: &[T],
         b: &[T],
@@ -831,6 +839,8 @@ impl<T: Scalar> BlockSparsePlan<T> {
                 have: scratch.len(),
             }));
         }
+
+        routes.clear();
 
         // Zero alpha or no products: apply only the beta rule, reading no input.
         if alpha == T::default() {
@@ -930,8 +940,10 @@ impl<T: Scalar> BlockSparsePlan<T> {
                     OutSource::Direct => &mut *cd,
                     OutSource::Staged => &mut *staged_d,
                 };
-                wp.plan
+                let route = wp
+                    .plan
                     .execute_into_accum(exec, alpha, lhs, rhs, beta_wave, out)?;
+                routes.push(route);
             }
         }
 

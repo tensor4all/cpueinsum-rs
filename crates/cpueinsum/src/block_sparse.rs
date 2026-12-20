@@ -53,7 +53,7 @@ use std::marker::PhantomData;
 
 pub use t4a_desc::block_sparse::{BlockSparseDesc, BlockSparseError};
 
-use crate::{Exec, Scalar};
+use crate::{Exec, GroupedRoute, Scalar};
 
 mod lower;
 use lower::LayoutPlan;
@@ -252,6 +252,7 @@ impl<T: Scalar> BlockSparsePlan<T> {
                     plan: self,
                     exec,
                     storage: RunStorage::Caller(slice),
+                    last_routes: Vec::with_capacity(self.layout.wave_plan_count()),
                 })
             }
             BlockSparseStorage::TeamLocal { max_mapped_bytes } => {
@@ -319,6 +320,7 @@ impl<T: Scalar> BlockSparsePlan<T> {
                         placed,
                         marker: PhantomData,
                     },
+                    last_routes: Vec::with_capacity(self.layout.wave_plan_count()),
                 })
             }
         }
@@ -331,6 +333,7 @@ pub struct BlockSparseRun<'p, 'a, 's, T: Scalar> {
     plan: &'p BlockSparsePlan<T>,
     exec: Exec<'a>,
     storage: RunStorage<'s, T>,
+    last_routes: Vec<GroupedRoute>,
 }
 
 #[derive(Debug)]
@@ -343,6 +346,13 @@ enum RunStorage<'s, T> {
 }
 
 impl<T: Scalar> BlockSparseRun<'_, '_, '_, T> {
+    /// Grouped scheduler routes taken by each wave group in the most recent
+    /// [`execute`](Self::execute) call (empty before the first call or when
+    /// `alpha == 0`).
+    pub fn last_routes(&self) -> &[GroupedRoute] {
+        &self.last_routes
+    }
+
     /// Execute `D <- alpha * sum(A * B) + beta * C` in place on the supplied D pattern.
     ///
     /// # Errors
@@ -360,9 +370,12 @@ impl<T: Scalar> BlockSparseRun<'_, '_, '_, T> {
             plan,
             exec,
             storage,
+            last_routes,
         } = self;
         match storage {
-            RunStorage::Caller(slice) => plan.run_layout(exec, slice, alpha, a, b, beta, cd),
+            RunStorage::Caller(slice) => {
+                plan.run_layout(exec, slice, last_routes, alpha, a, b, beta, cd)
+            }
             RunStorage::Team { placed, .. } => {
                 let bytes = placed.as_mut().map(threadteam::PlacedBytes::as_bytes_mut);
                 let slice: &mut [T] = match bytes {
@@ -377,7 +390,7 @@ impl<T: Scalar> BlockSparseRun<'_, '_, '_, T> {
                         })?,
                     _ => &mut [],
                 };
-                plan.run_layout(exec, slice, alpha, a, b, beta, cd)
+                plan.run_layout(exec, slice, last_routes, alpha, a, b, beta, cd)
             }
         }
     }

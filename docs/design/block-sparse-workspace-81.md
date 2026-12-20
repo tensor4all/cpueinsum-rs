@@ -34,12 +34,14 @@ of Team, width, policy, placement or plan.
 | GEMM-private scratch and shared kernel panels | Still owned by the existing `Exec` workspace provider and tcontract (tensor4all/tcontract-rs#239 and threadteam-rs#103); this design does not add a second workspace. |
 
 On the Team path `bind` opens a single team scope, checks `has_workspace()`,
-derives the actual places from `t.places()`, splits into maximal contiguous runs
-of one node (so a `[A, B, A, B]` placement is rejected as mixed shares instead of
-crossing nodes), calls `allocate_placed` with the exact byte size, and rebuilds
-the `Exec` bundle with `Exec::from_token`. Missing Team/workspace, unknown node,
-unsupported platform, cap overflow and mapping failures are typed errors; there
-is no silent fallback to another route.
+derives the actual places from `t.places()`, splits them into maximal contiguous
+runs of one node, requests the exact byte size on the first run and `0`-byte
+idle shares on any remaining runs (so an interleaved placement such as
+`[A, B, A, B]` is split into four single-node shares and accepted with scratch
+allocated on the first run only, rather than letting a share cross nodes), calls
+`allocate_placed`, and rebuilds the `Exec` bundle with `Exec::from_token`.
+Missing Team/workspace, unknown node, unsupported platform, cap overflow and
+mapping failures are typed errors; there is no silent fallback to another route.
 
 ## 3. Layout and ownership
 

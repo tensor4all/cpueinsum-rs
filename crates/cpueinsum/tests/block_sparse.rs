@@ -1,8 +1,11 @@
+mod common;
+
 use cpueinsum::block_sparse::{
-    BlockSparseDesc, BlockSparseLowering, BlockSparsePlan, BlockSparseStorage,
+    BlockSparseContractError, BlockSparseDesc, BlockSparseLowering, BlockSparsePlan,
+    BlockSparseStorage,
 };
 use cpueinsum::strided_view::{StridedView, StridedViewMut};
-use cpueinsum::{contract_into, Exec, Scalar};
+use cpueinsum::{contract_into, BatchPolicy, BatchStrategy, Error, Exec, GroupedRoute, Scalar};
 use num_complex::{Complex32, Complex64};
 use t4a_desc::ScalarKind;
 
@@ -519,11 +522,24 @@ fn pruned_pattern_missing_block_and_alpha_zero() {
     check_case::<f64>(&a_missing, &[0, 1], &b, &[1, 2], &d_both, &[0, 2], 1, 1, 9);
 }
 
+fn is_width_two_route(route: GroupedRoute) -> bool {
+    matches!(
+        route,
+        GroupedRoute::Outer { lanes: 2 }
+            | GroupedRoute::Inner { threads: 2 }
+            | GroupedRoute::Placed { lanes: 2, .. }
+            | GroupedRoute::Split { .. }
+    )
+}
+
 #[test]
 fn bitwise_equal_across_widths_and_plan_reuse() {
     // Non-integer data, reused plan on fresh buffers and scalars, width 1 vs 2.
+    // Four 64x128x64 merged-K jobs (~4.2M flops) cross the Auto serial cutoff
+    // on the reference-cost 2-thread pool, exercising the default Auto width-2
+    // route as well as warm replay on the same scratch.
     let sections = vec![2, 2];
-    let extents = vec![8, 8, 8, 8];
+    let extents = vec![64, 64, 64, 64];
     let a_coords = vec![vec![0, 0], vec![0, 1], vec![1, 0], vec![1, 1]];
     let b_coords = vec![vec![0, 0], vec![0, 1], vec![1, 0], vec![1, 1]];
     let d_coords = vec![vec![0, 0], vec![0, 1], vec![1, 0], vec![1, 1]];
@@ -531,6 +547,8 @@ fn bitwise_equal_across_widths_and_plan_reuse() {
     let b = packed_desc::<f64>(sections.clone(), extents.clone(), &b_coords);
     let d = packed_desc::<f64>(sections.clone(), extents.clone(), &d_coords);
     let plan = BlockSparsePlan::<f64>::prepare(&a, &[0, 1], &b, &[1, 2], &d, &[0, 2]).unwrap();
+    let waves = plan.structure().waves;
+    assert_eq!(waves, 1);
     let make = |scale: f64, n: usize, seed: usize| -> Vec<f64> {
         (0..n)
             .map(|i| {
@@ -547,15 +565,21 @@ fn bitwise_equal_across_widths_and_plan_reuse() {
     let mut scratch = vec![0.0; plan.scratch_len()];
     {
         let mut exec = Exec::serial();
-        plan.bind(exec.reborrow(), BlockSparseStorage::Caller(&mut scratch))
-            .unwrap()
-            .execute(1.25, &adata, &bdata, 0.5, &mut serial_out)
+        let mut run = plan
+            .bind(exec.reborrow(), BlockSparseStorage::Caller(&mut scratch))
             .unwrap();
+        run.execute(1.25, &adata, &bdata, 0.5, &mut serial_out)
+            .unwrap();
+        assert_eq!(run.last_routes(), &[GroupedRoute::Serial]);
     }
 
-    let thread_pool = threadteam::Pool::builder().threads(2).build().unwrap();
+    let thread_pool = common::pool_with_reference_costs(2);
     let pool = cpueinsum::Pool::borrow(&thread_pool);
     let mut parallel_exec = Exec::new(&pool, 2).unwrap();
+    let root = parallel_exec
+        .token()
+        .ledger_root()
+        .expect("a pooled token is a root");
     let mut parallel_out = cdata.clone();
     {
         let mut run = plan
@@ -567,18 +591,37 @@ fn bitwise_equal_across_widths_and_plan_reuse() {
         // Warm replay with different scalars/buffers on the same scratch.
         run.execute(1.25, &adata, &bdata, 0.5, &mut parallel_out)
             .unwrap();
+        assert_eq!(run.last_routes().len(), waves);
+        assert!(
+            run.last_routes().iter().copied().all(is_width_two_route),
+            "expected width-2 Auto route, got {:?}",
+            run.last_routes()
+        );
+        assert_eq!(threadteam::ledger::installs(root), waves);
+
         let mut again = cdata.clone();
         run.execute(2.0, &adata, &bdata, 1.0, &mut again).unwrap();
+        assert_eq!(run.last_routes().len(), waves);
+        assert!(
+            run.last_routes().iter().copied().all(is_width_two_route),
+            "expected width-2 Auto route on replay, got {:?}",
+            run.last_routes()
+        );
+        assert_eq!(threadteam::ledger::installs(root), 2 * waves);
+
         let bits: Vec<u64> = again.iter().map(|x| x.to_bits()).collect();
         let mut serial_again = cdata.clone();
         let mut serial_exec = Exec::serial();
-        plan.bind(
-            serial_exec.reborrow(),
-            BlockSparseStorage::Caller(&mut scratch),
-        )
-        .unwrap()
-        .execute(2.0, &adata, &bdata, 1.0, &mut serial_again)
-        .unwrap();
+        let mut serial_run = plan
+            .bind(
+                serial_exec.reborrow(),
+                BlockSparseStorage::Caller(&mut scratch),
+            )
+            .unwrap();
+        serial_run
+            .execute(2.0, &adata, &bdata, 1.0, &mut serial_again)
+            .unwrap();
+        assert_eq!(serial_run.last_routes(), &[GroupedRoute::Serial]);
         assert_eq!(
             bits,
             serial_again.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
@@ -611,40 +654,59 @@ fn bitwise_case<T: TestScalar>(
     let bdata = make(b.required_len(), 2);
     let cdata = make(d.required_len(), 3);
     let plan = BlockSparsePlan::<T>::prepare(a, modes_a, b, modes_b, d, modes_d).unwrap();
+    let waves = plan.structure().waves;
+    assert!(waves >= 1);
     let mut scratch = vec![T::default(); plan.scratch_len()];
 
     let mut serial_out = cdata.clone();
     {
         let mut exec = Exec::serial();
-        plan.bind(exec.reborrow(), BlockSparseStorage::Caller(&mut scratch))
-            .unwrap()
-            .execute(
-                T::from_i64(1),
-                &adata,
-                &bdata,
-                T::from_i64(2),
-                &mut serial_out,
-            )
+        let mut run = plan
+            .bind(exec.reborrow(), BlockSparseStorage::Caller(&mut scratch))
             .unwrap();
+        run.execute(
+            T::from_i64(1),
+            &adata,
+            &bdata,
+            T::from_i64(2),
+            &mut serial_out,
+        )
+        .unwrap();
+        assert_eq!(run.last_routes(), vec![GroupedRoute::Serial; waves]);
     }
 
     let thread_pool = threadteam::Pool::builder().threads(2).build().unwrap();
     let pool = cpueinsum::Pool::borrow(&thread_pool);
-    let mut parallel_exec = Exec::new(&pool, 2).unwrap();
+    // Force width-2 outer lanes so small cross-dtype/lowering test cases
+    // genuinely exercise parallel dispatch instead of staying serial under Auto.
+    let mut parallel_exec = Exec::new(&pool, 2)
+        .unwrap()
+        .with_batch_policy(BatchPolicy::new(BatchStrategy::Outer));
+    let root = parallel_exec
+        .token()
+        .ledger_root()
+        .expect("a pooled token is a root");
     let mut parallel_out = cdata.clone();
-    plan.bind(
-        parallel_exec.reborrow(),
-        BlockSparseStorage::Caller(&mut scratch),
-    )
-    .unwrap()
-    .execute(
-        T::from_i64(1),
-        &adata,
-        &bdata,
-        T::from_i64(2),
-        &mut parallel_out,
-    )
-    .unwrap();
+    let mut parallel_run = plan
+        .bind(
+            parallel_exec.reborrow(),
+            BlockSparseStorage::Caller(&mut scratch),
+        )
+        .unwrap();
+    parallel_run
+        .execute(
+            T::from_i64(1),
+            &adata,
+            &bdata,
+            T::from_i64(2),
+            &mut parallel_out,
+        )
+        .unwrap();
+    assert_eq!(
+        parallel_run.last_routes(),
+        vec![GroupedRoute::Outer { lanes: 2 }; waves]
+    );
+    assert_eq!(threadteam::ledger::installs(root), waves);
 
     let serial_bits: Vec<u64> = serial_out.iter().flat_map(|x| x.bit_words()).collect();
     let parallel_bits: Vec<u64> = parallel_out.iter().flat_map(|x| x.bit_words()).collect();
@@ -826,4 +888,139 @@ fn descriptor_error_tests_surface_through_prepare() {
     let b = packed_desc::<f64>(vec![1, 1], vec![2, 2], &[vec![0, 0]]);
     let plan = BlockSparsePlan::<f64>::prepare(&ok, &[0, 1], &b, &[1, 2], &d, &[0, 2]);
     assert!(plan.is_err());
+}
+
+#[test]
+fn team_local_storage_paths() {
+    use std::time::Duration;
+    use threadteam::{PlacementAllocError, ProcBind};
+
+    // Equal contracted extents: merged-K lowering needs nonempty scratch.
+    let sections = vec![2, 2];
+    let coords = vec![vec![0, 0], vec![0, 1], vec![1, 0], vec![1, 1]];
+    let a = packed_desc::<f64>(sections.clone(), vec![3, 4, 2, 2], &coords);
+    let b = packed_desc::<f64>(sections.clone(), vec![2, 2, 5, 6], &coords);
+    let d = packed_desc::<f64>(sections, vec![3, 4, 5, 6], &coords);
+    let plan = BlockSparsePlan::<f64>::prepare(&a, &[0, 1], &b, &[1, 2], &d, &[0, 2]).unwrap();
+    assert!(plan.scratch_len() > 0);
+
+    let adata = make_data::<f64>(&a, 1, 0);
+    let bdata = make_data::<f64>(&b, 2, 0);
+    let cdata = make_data::<f64>(&d, 3, 0);
+
+    let mut caller_scratch = vec![0.0; plan.scratch_len()];
+    let mut caller_out = cdata.clone();
+    {
+        let mut exec = Exec::serial();
+        plan.bind(
+            exec.reborrow(),
+            BlockSparseStorage::Caller(&mut caller_scratch),
+        )
+        .unwrap()
+        .execute(1.5, &adata, &bdata, -0.5, &mut caller_out)
+        .unwrap();
+    }
+
+    // Serial and plain-pool Exec have no persistent Team/workspace.
+    assert!(matches!(
+        plan.bind(
+            Exec::serial(),
+            BlockSparseStorage::TeamLocal {
+                max_mapped_bytes: 1 << 20,
+            },
+        ),
+        Err(Error::BlockSparseContract(
+            BlockSparseContractError::UnavailableTeam
+        ))
+    ));
+    let plain_pool = threadteam::Pool::builder().threads(2).build().unwrap();
+    let pool = cpueinsum::Pool::borrow(&plain_pool);
+    assert!(matches!(
+        plan.bind(
+            Exec::new(&pool, 2).unwrap(),
+            BlockSparseStorage::TeamLocal {
+                max_mapped_bytes: 1 << 20,
+            },
+        ),
+        Err(Error::BlockSparseContract(
+            BlockSparseContractError::UnavailableTeam
+        ))
+    ));
+
+    // Persistent Team path.
+    let team_pool = threadteam::Pool::builder()
+        .threads(2)
+        .proc_bind(&[ProcBind::Close])
+        .acquire_timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let team = team_pool.into_team(2).unwrap();
+    let mut exec = Exec::from_token(team.exec(2), None, BatchPolicy::new(BatchStrategy::Outer));
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        assert!(matches!(
+            plan.bind(
+                exec.reborrow(),
+                BlockSparseStorage::TeamLocal {
+                    max_mapped_bytes: 1 << 20,
+                },
+            ),
+            Err(Error::BlockSparseContract(
+                BlockSparseContractError::Placement(PlacementAllocError::Unsupported)
+            ))
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let all_nodes_known = exec
+            .token()
+            .team(|t| t.places().iter().all(|p| !p.node.is_unknown()))
+            .unwrap();
+        if !all_nodes_known {
+            assert!(matches!(
+                plan.bind(
+                    exec.reborrow(),
+                    BlockSparseStorage::TeamLocal {
+                        max_mapped_bytes: 1 << 20,
+                    },
+                ),
+                Err(Error::BlockSparseContract(
+                    BlockSparseContractError::Placement(PlacementAllocError::UnknownNode { .. })
+                ))
+            ));
+            return;
+        }
+
+        // Zero cap must be rejected before any execution.
+        assert!(matches!(
+            plan.bind(
+                exec.reborrow(),
+                BlockSparseStorage::TeamLocal {
+                    max_mapped_bytes: 0,
+                },
+            ),
+            Err(Error::BlockSparseContract(
+                BlockSparseContractError::Placement(PlacementAllocError::CapExceeded { .. })
+            ))
+        ));
+
+        let mut run = plan
+            .bind(
+                exec.reborrow(),
+                BlockSparseStorage::TeamLocal {
+                    max_mapped_bytes: 1 << 20,
+                },
+            )
+            .unwrap();
+        let mut team_out = cdata.clone();
+        run.execute(1.5, &adata, &bdata, -0.5, &mut team_out)
+            .unwrap();
+        assert_eq!(run.last_routes(), &[GroupedRoute::Outer { lanes: 2 }]);
+        assert_eq!(
+            team_out.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            caller_out.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+        );
+    }
 }
