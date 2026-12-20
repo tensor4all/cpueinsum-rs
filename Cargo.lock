@@ -182,6 +182,7 @@ dependencies = [
  "rand",
  "rand_chacha",
  "strided-view",
+ "t4a-cost",
  "t4a-desc",
  "tcontract",
  "tcontract-exec",

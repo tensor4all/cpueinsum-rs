@@ -98,10 +98,9 @@ fn vendor_group_preparation_builds_no_native_child() {
     }
     let (_, _, one) = measured[0];
     for (count, calls, bytes) in &measured {
-        // Bounded metadata and summary tables; no allocation per job. A single
-        // job forms no strided run and prepares no child, so it is one short.
-        let expected = if *count == 1 { 12 } else { 13 };
-        assert_eq!(*calls, expected, "{count} jobs");
+        // Bounded metadata and summary tables; no allocation per job (summary
+        // run coverage is streamed without allocating a run vector).
+        assert_eq!(*calls, 12, "{count} jobs");
         if *count == 1 {
             // One job's whole metadata is far below one native child, so this
             // fails the moment the vendor route prepares numerical children.

@@ -1,0 +1,157 @@
+#!/usr/bin/env python3
+"""Regression tests for `benchmarks/issue80/fit_routes.py`."""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import fit_routes
+
+
+def _fit(fixed_ns: float, muladds_per_ns: float, gain_margin: float = 0.0) -> fit_routes.RouteFitParams:
+    return fit_routes.RouteFitParams(
+        fixed_ns=fixed_ns,
+        muladds_per_ns=muladds_per_ns,
+        parallel_ns=0.0,
+        per_width_ns=0.0,
+        task_ns=0.0,
+        per_geometry_ns=0.0,
+        tile_muladds=0.0,
+        gain_margin=gain_margin,
+    )
+
+
+class FitRoutesEligibilityTests(unittest.TestCase):
+    def test_select_route_uses_timed_strided_row_even_when_capture_runs_empty(self) -> None:
+        # Capture had `runs: []` (`run_coverage == 0.0`), yet replay timed the
+        # forced `strided_runs` row (native preparation found a run).
+        summary = fit_routes.CallSummary(
+            call_id="c0",
+            dtype="float64",
+            multiplicity=1,
+            job_count=8,
+            distinct_geometries=1,
+            job_work=(8,) * 8,
+            total_work=64,
+            largest_job_work_share=0.125,
+            run_coverage=0.0,
+        )
+        pj = _fit(fixed_ns=100.0, muladds_per_ns=10.0)
+        fused = _fit(fixed_ns=500.0, muladds_per_ns=10.0)
+        sr = _fit(fixed_ns=20.0, muladds_per_ns=10.0, gain_margin=0.05)
+
+        # When replay timed `strided_runs`, it must be eligible and selected.
+        chosen = fit_routes.select_route(
+            pj, fused, sr, summary, width=1, available_routes=["per_job", "fused", "strided_runs"]
+        )
+        self.assertEqual(chosen, "strided_runs")
+
+        # When replay skipped `strided_runs` (absent from available_routes),
+        # `select_route` must not pick it.
+        chosen_no_sr = fit_routes.select_route(
+            pj, fused, sr, summary, width=1, available_routes=["per_job", "fused"]
+        )
+        self.assertEqual(chosen_no_sr, "per_job")
+
+    def test_end_to_end_regret_not_underreported_when_capture_runs_empty(self) -> None:
+        # Build an export where capture `run_job_coverage` is null on every call,
+        # `strided_runs` is timed on every call, and on one call `strided_runs`
+        # is predicted faster (matching the other calls) while actually slower
+        # than `per_job` by >100%. The old code gated on `run_coverage > 0.0`,
+        # refused to predict `strided_runs`, fell back to `per_job`, and
+        # underreported regret on that call as 0%.
+        calls = []
+        rows = []
+        specs = [
+            # Three calls where strided_runs is much faster than per_job -> fitter
+            # learns strided_runs is faster for this work regime.
+            ("fast_1", 1000, 1000.0, 2000.0, 100.0),
+            ("fast_2", 2000, 2000.0, 4000.0, 200.0),
+            ("fast_3", 4000, 4000.0, 8000.0, 400.0),
+            # One outlier call where strided_runs is actually 3x slower than per_job,
+            # though the fitted model predicts strided_runs to win.
+            ("bad_sr", 1500, 500.0, 3000.0, 1500.0),
+        ]
+        for cid, work, pj_ns, fused_ns, sr_ns in specs:
+            calls.append(
+                {
+                    "call_id": cid,
+                    "dtype": "float64",
+                    "multiplicity": 1,
+                    "jobs": 4,
+                    "distinct_geometries": 1,
+                    "work": work,
+                    "largest_job_share": 0.25,
+                    "run_job_coverage": None,
+                }
+            )
+            for j in range(4):
+                rows.append(
+                    {
+                        "kind": "job",
+                        "call_id": cid,
+                        "job": j,
+                        "m": 5,
+                        "n": 5,
+                        "k": work // 100,
+                    }
+                )
+            for route, ns in (("per_job", pj_ns), ("fused", fused_ns), ("strided_runs", sr_ns)):
+                rows.append(
+                    {
+                        "kind": "call",
+                        "dtype": "float64",
+                        "call_id": cid,
+                        "width": 1,
+                        "route": route,
+                        "measured_ns": ns,
+                    }
+                )
+
+        doc = {
+            "format": fit_routes.EXPECTED_FORMAT,
+            "metadata": {
+                "campaign_commit": "test",
+                "host_class": "test-host",
+                "captures": [{"stem": "cap0", "sha256": "0" * 64}],
+                "calls": calls,
+            },
+            "rows": rows,
+        }
+        with tempfile.TemporaryDirectory() as tmpdir:
+            export_path = Path(tmpdir) / "export.json"
+            export_path.write_text(json.dumps(doc), encoding="utf-8")
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = fit_routes.main(
+                    [
+                        "--vendor",
+                        "TestVendor",
+                        "--family",
+                        "6",
+                        "--model",
+                        "99",
+                        "--cpus",
+                        "16",
+                        "--default-width",
+                        "1",
+                        str(export_path),
+                    ]
+                )
+        self.assertEqual(rc, 0)
+        out = buf.getvalue()
+        # `bad_sr` must be predicted as `strided_runs` and reported as >10%
+        # regret (200%), NOT masked by `run_job_coverage: None`.
+        self.assertIn("over_10pct=1", out, out)
+        self.assertIn("call=bad_sr w=1 auto=strided_runs(1500.0ns) best=per_job(500.0ns) regret=200.0%", out)
+
+
+if __name__ == "__main__":
+    unittest.main()

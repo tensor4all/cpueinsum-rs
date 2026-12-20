@@ -256,7 +256,7 @@ fn parse(argv: &[String]) -> Result<Args, String> {
             Row::of(r).ok_or_else(|| {
                 format!(
                     "unknown row {r:?}; this binary carries {}",
-                    replay::ROWS.join(",")
+                    replay::ALL_ROWS.join(",")
                 )
             })
         })
@@ -531,7 +531,8 @@ impl Grid<'_> {
         jobs: Vec<cpueinsum::GroupedGemmJob>,
         exec: &mut Exec<'_>,
     ) {
-        let mut cell = match Cell::<T>::new(jobs, call.beta.is_none()) {
+        let mut cell = match Cell::<T>::new_with_width(jobs, call.beta.is_none(), self.args.threads)
+        {
             Ok(cell) => cell,
             Err(note) => {
                 for r in 0..self.args.rows.len() {
@@ -567,6 +568,11 @@ impl Grid<'_> {
             };
             if first.0.vendor_declined() {
                 let note = format!("vendor declined, ran native ({})", first.0);
+                self.push(base, name, Status::Skipped, note);
+                continue;
+            }
+            if let Some(reason) = first.0.unavailable_reason() {
+                let note = format!("route unavailable: {reason}");
                 self.push(base, name, Status::Skipped, note);
                 continue;
             }

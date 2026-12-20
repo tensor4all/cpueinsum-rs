@@ -482,13 +482,17 @@ fn route_fixture_jobs() -> [GroupedGemmJob; 6] {
 }
 
 /// Every route a caller can ask for, by name.
-fn route_options() -> [(&'static str, GroupedOptions); 4] {
+fn route_options() -> [(&'static str, GroupedOptions); 5] {
     [
         ("auto", GroupedOptions::default()),
         ("auto+runs", runs_on()),
         (
             "per-job",
             runs_on().with_execution(GroupedExecution::PerJob),
+        ),
+        (
+            "strided-runs",
+            GroupedOptions::default().with_execution(GroupedExecution::StridedRuns),
         ),
         ("fused", runs_on().with_execution(GroupedExecution::Fused)),
     ]
@@ -564,9 +568,16 @@ where
         assert_eq!(plan.required_out_len(), 32, "{name}");
         assert_eq!(
             plan.strided_runs().len(),
-            usize::from(name == "auto+runs"),
+            usize::from(name == "auto+runs" || name == "strided-runs"),
             "{name}"
         );
+        let expected_selected = match name {
+            "auto" | "per-job" => GroupedExecution::PerJob,
+            "auto+runs" | "strided-runs" => GroupedExecution::StridedRuns,
+            "fused" => GroupedExecution::Fused,
+            other => panic!("unexpected route {other}"),
+        };
+        assert_eq!(plan.selected_execution(), expected_selected, "{name}");
         for threads in [1, 4] {
             let mut exec = if threads == 1 {
                 Exec::serial()
@@ -748,4 +759,645 @@ fn grouped_err<T>(result: Result<T>) -> Option<GroupedError> {
         Err(Error::Grouped(error)) => Some(error),
         Err(other) => panic!("expected a grouped error, got {other:?}"),
     }
+}
+
+#[test]
+fn a_forced_strided_runs_route_without_runs_is_refused_at_preparation() {
+    // Two distinct geometries: no batched strided run can be formed.
+    let jobs = [
+        GroupedGemmJob::new(0, 0, 0, 2, 2, 2),
+        GroupedGemmJob::new(0, 0, 4, 1, 1, 1),
+    ];
+    let forced = GroupedOptions::default().with_execution(GroupedExecution::StridedRuns);
+    let err =
+        GroupedPlan::<f64>::new_with_options(&jobs, [Op::Identity; 3], &Default::default(), forced);
+    assert_eq!(
+        grouped_err(err),
+        Some(GroupedError::StridedRunsUnavailable {
+            reason: "batch forms no batched strided run",
+        })
+    );
+    // An empty batch also has no strided run.
+    let empty = GroupedPlan::<f64>::prepare_jobs_with(&[], forced);
+    assert!(matches!(
+        grouped_err(empty),
+        Some(GroupedError::StridedRunsUnavailable { .. })
+    ));
+}
+
+/// Exact integer reference for a `GemmBatch` with arbitrary `Trans` ops and
+/// leading dimensions `(lda, ldb, ldc)`.
+fn batch_integer_reference(
+    batch: &GemmBatch,
+    alpha: (i64, i64),
+    lhs: &[(i64, i64)],
+    rhs: &[(i64, i64)],
+    beta: (i64, i64),
+    initial: &[(i64, i64)],
+    complex: bool,
+) -> Vec<(i64, i64)> {
+    let mul = |a: (i64, i64), b: (i64, i64)| (a.0 * b.0 - a.1 * b.1, a.0 * b.1 + a.1 * b.0);
+    let add = |a: (i64, i64), b: (i64, i64)| (a.0 + b.0, a.1 + b.1);
+    let read = |buf: &[(i64, i64)], off: usize, r: usize, c: usize, ld: usize, t: Trans| {
+        let idx = match t {
+            Trans::N => off + r + c * ld,
+            Trans::T | Trans::C => off + c + r * ld,
+        };
+        let v = buf[idx];
+        match t {
+            Trans::C if complex => (v.0, -v.1),
+            _ => v,
+        }
+    };
+    let ops = batch.ops();
+    let mut out = initial.to_vec();
+    for job in batch.jobs() {
+        for c in 0..job.n {
+            for r in 0..job.m {
+                let mut sum = (0, 0);
+                for l in 0..job.k {
+                    let a = read(lhs, job.a_offset, r, l, job.lda, ops.a);
+                    let b = read(rhs, job.b_offset, l, c, job.ldb, ops.b);
+                    sum = add(sum, mul(a, b));
+                }
+                let o = job.c_offset + r + c * job.ldc;
+                out[o] = add(mul(alpha, sum), mul(beta, initial[o]));
+            }
+        }
+    }
+    out
+}
+
+fn check_gemm_batch_routes<T>(complex: bool, make: fn((i64, i64)) -> T, bits: fn(&T) -> [u64; 2])
+where
+    T: Scalar + Copy + PartialEq + core::fmt::Debug,
+{
+    let scalar = scalar_kind(T::STORAGE);
+    let cfg = PlanConfig::default();
+    let im = |v: i64| if complex { v } else { 0 };
+    let thread_pool = threadteam::Pool::builder().threads(4).build().unwrap();
+    let pool = crate::Pool::borrow(&thread_pool);
+
+    for ops in [
+        GemmOps {
+            a: Trans::N,
+            b: Trans::N,
+        },
+        GemmOps {
+            a: Trans::T,
+            b: Trans::N,
+        },
+        GemmOps {
+            a: Trans::N,
+            b: Trans::C,
+        },
+        GemmOps {
+            a: Trans::C,
+            b: Trans::T,
+        },
+    ] {
+        // Two strided padded 2x2x3 jobs + one distinct 2x2x3 job with larger ldc
+        // (same m,k,n, different ldc -> must get distinct children!).
+        let lda_base = if ops.a == Trans::N { 3 } else { 4 };
+        let ldb_base = if ops.b == Trans::N { 4 } else { 3 };
+        let jobs = vec![
+            GemmJob {
+                a_offset: 0,
+                b_offset: 0,
+                c_offset: 0,
+                m: 2,
+                n: 2,
+                k: 3,
+                lda: lda_base,
+                ldb: ldb_base,
+                ldc: 3,
+            },
+            GemmJob {
+                a_offset: 12,
+                b_offset: 12,
+                c_offset: 6,
+                m: 2,
+                n: 2,
+                k: 3,
+                lda: lda_base,
+                ldb: ldb_base,
+                ldc: 3,
+            },
+            GemmJob {
+                a_offset: 0,
+                b_offset: 0,
+                c_offset: 12,
+                m: 2,
+                n: 2,
+                k: 3,
+                lda: lda_base,
+                ldb: ldb_base,
+                ldc: 4,
+            },
+        ];
+        let batch = GemmBatch::new(scalar, ops, jobs).unwrap();
+        let lhs_len = batch.required_len(Operand::A);
+        let rhs_len = batch.required_len(Operand::B);
+        let out_len = batch.required_len(Operand::C);
+        let lhs_i: Vec<(i64, i64)> = (0..lhs_len)
+            .map(|i| ((i as i64 * 5 % 7) - 3, im((i as i64 * 3 % 5) - 2)))
+            .collect();
+        let rhs_i: Vec<(i64, i64)> = (0..rhs_len)
+            .map(|i| ((i as i64 * 3 % 7) - 3, im((i as i64 * 2 % 5) - 2)))
+            .collect();
+        let init_i: Vec<(i64, i64)> = (0..out_len)
+            .map(|i| ((i as i64 % 5) - 2, im((i as i64 % 3) - 1)))
+            .collect();
+        let (alpha_i, beta_i) = ((2, im(-1)), (-1, im(2)));
+        let want_accum =
+            batch_integer_reference(&batch, alpha_i, &lhs_i, &rhs_i, beta_i, &init_i, complex);
+        let want_into =
+            batch_integer_reference(&batch, alpha_i, &lhs_i, &rhs_i, (0, 0), &init_i, complex);
+        let to_t = |v: &[(i64, i64)]| v.iter().copied().map(make).collect::<Vec<T>>();
+        let (lhs, rhs, init) = (to_t(&lhs_i), to_t(&rhs_i), to_t(&init_i));
+        let (alpha, beta) = (make(alpha_i), make(beta_i));
+        let expected = [to_t(&want_into), to_t(&want_accum)];
+        let to_bits = |v: &[T]| v.iter().map(bits).collect::<Vec<_>>();
+        let mut baseline: Option<[Vec<[u64; 2]>; 2]> = None;
+
+        for execution in [
+            GroupedExecution::PerJob,
+            GroupedExecution::StridedRuns,
+            GroupedExecution::Fused,
+        ] {
+            let opts = GroupedOptions::default().with_execution(execution);
+            let plan = GroupedPlan::<T>::from_gemm_batch(batch.clone(), &cfg, opts).unwrap();
+            assert_eq!(plan.selected_execution(), execution, "{ops:?}");
+            // Distinct ldc => 2 distinct geometries (not collapsed into 1).
+            assert_eq!(plan.summary().distinct_geometries, 2, "{ops:?}");
+            // Padded ldc > m must be refused for execute_uninit before writing.
+            let mut uninit = vec![MaybeUninit::<T>::uninit(); out_len];
+            assert_eq!(
+                grouped_err(
+                    plan.execute_uninit(
+                        &mut Exec::serial(),
+                        alpha,
+                        &lhs,
+                        &rhs,
+                        T::default(),
+                        &mut uninit
+                    )
+                    .map(|_| ())
+                ),
+                Some(GroupedError::FreshCoverage),
+                "{ops:?} {execution:?}"
+            );
+            for threads in [1, 4] {
+                let mut exec = if threads == 1 {
+                    Exec::serial()
+                } else {
+                    Exec::new(&pool, threads).unwrap()
+                };
+                let mut into = init.clone();
+                let route = plan
+                    .execute_into(&mut exec, alpha, &lhs, &rhs, &mut into)
+                    .unwrap();
+                assert_eq!(
+                    matches!(route, GroupedRoute::Fused(_)),
+                    execution == GroupedExecution::Fused
+                );
+                assert_eq!(into, expected[0], "{ops:?} {execution:?} into t={threads}");
+                let mut accum = init.clone();
+                plan.execute_into_accum(&mut exec, alpha, &lhs, &rhs, beta, &mut accum)
+                    .unwrap();
+                assert_eq!(
+                    accum, expected[1],
+                    "{ops:?} {execution:?} accum t={threads}"
+                );
+                let got = [to_bits(&into), to_bits(&accum)];
+                match &baseline {
+                    None => baseline = Some(got),
+                    Some(first) => {
+                        assert_eq!(&got, first, "{ops:?} {execution:?} bits t={threads}")
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn gemm_batch_supports_trans_ops_leading_dims_and_all_routes() {
+    #[cfg(any(feature = "dtype-c64", feature = "dtype-c32"))]
+    use num_complex::Complex;
+    #[cfg(feature = "dtype-f64")]
+    check_gemm_batch_routes::<f64>(false, |v| v.0 as f64, |x| [x.to_bits(), 0]);
+    #[cfg(feature = "dtype-f32")]
+    check_gemm_batch_routes::<f32>(false, |v| v.0 as f32, |x| [x.to_bits().into(), 0]);
+    #[cfg(feature = "dtype-c64")]
+    check_gemm_batch_routes::<Complex<f64>>(
+        true,
+        |v| Complex::new(v.0 as f64, v.1 as f64),
+        |x| [x.re.to_bits(), x.im.to_bits()],
+    );
+    #[cfg(feature = "dtype-c32")]
+    check_gemm_batch_routes::<Complex<f32>>(
+        true,
+        |v| Complex::new(v.0 as f32, v.1 as f32),
+        |x| [x.re.to_bits().into(), x.im.to_bits().into()],
+    );
+
+    // Scalar mismatch is refused before planning.
+    let ops = GemmOps {
+        a: Trans::N,
+        b: Trans::N,
+    };
+    let f32_batch = GemmBatch::new(
+        ScalarKind::F32,
+        ops,
+        vec![GemmJob::compact(ops, [0, 0, 0], 1, 1, 1)],
+    )
+    .unwrap();
+    assert_eq!(
+        grouped_err(GroupedPlan::<f64>::from_gemm_batch(
+            f32_batch,
+            &PlanConfig::default(),
+            GroupedOptions::default(),
+        )),
+        Some(GroupedError::ScalarMismatch {
+            expected: ScalarKind::F64,
+            actual: ScalarKind::F32,
+        })
+    );
+}
+
+#[cfg(all(feature = "dtype-f64", feature = "dtype-f32"))]
+#[test]
+fn two_stage_prepared_metadata_preserves_scalar_and_rejects_mismatch() {
+    let ops = GemmOps {
+        a: Trans::N,
+        b: Trans::N,
+    };
+    let f32_batch = GemmBatch::new(
+        ScalarKind::F32,
+        ops,
+        vec![GemmJob::compact(ops, [0, 0, 0], 2, 2, 2)],
+    )
+    .unwrap();
+    let prepared_batch = GroupedPlan::<f32>::prepare_batch(f32_batch).unwrap();
+    let cfg = PlanConfig::default();
+
+    // `from_prepared` must refuse F32 metadata when constructing an f64 plan,
+    // even on the default Auto/PerJob route.
+    assert_eq!(
+        grouped_err(GroupedPlan::<f64>::from_prepared(
+            prepared_batch.clone(),
+            [Op::Identity; 3],
+            &cfg,
+        )),
+        Some(GroupedError::ScalarMismatch {
+            expected: ScalarKind::F64,
+            actual: ScalarKind::F32,
+        })
+    );
+
+    // `from_prepared_with` must refuse before invoking the child closure.
+    let mut called = 0usize;
+    assert_eq!(
+        grouped_err(GroupedPlan::<f64>::from_prepared_with(
+            prepared_batch,
+            [Op::Identity; 3],
+            &cfg,
+            |key| {
+                called += 1;
+                key.build::<f64>().map(Arc::new)
+            },
+        )),
+        Some(GroupedError::ScalarMismatch {
+            expected: ScalarKind::F64,
+            actual: ScalarKind::F32,
+        })
+    );
+    assert_eq!(
+        called, 0,
+        "scalar mismatch must fail before building children"
+    );
+
+    // `prepare_jobs` also retains its scalar tag for two-stage construction.
+    let prepared_jobs =
+        GroupedPlan::<f32>::prepare_jobs(&[GroupedGemmJob::new(0, 0, 0, 2, 2, 2)]).unwrap();
+    assert_eq!(
+        grouped_err(GroupedPlan::<f64>::from_prepared(
+            prepared_jobs,
+            [Op::Identity; 3],
+            &cfg,
+        )),
+        Some(GroupedError::ScalarMismatch {
+            expected: ScalarKind::F64,
+            actual: ScalarKind::F32,
+        })
+    );
+}
+
+#[test]
+fn gemm_batch_caller_cache_keys_on_trans_and_leading_dims() {
+    let ops = GemmOps {
+        a: Trans::T,
+        b: Trans::N,
+    };
+    let jobs = vec![
+        GemmJob {
+            a_offset: 0,
+            b_offset: 0,
+            c_offset: 0,
+            m: 2,
+            n: 2,
+            k: 2,
+            lda: 2,
+            ldb: 2,
+            ldc: 2,
+        },
+        GemmJob {
+            a_offset: 0,
+            b_offset: 0,
+            c_offset: 4,
+            m: 2,
+            n: 2,
+            k: 2,
+            lda: 2,
+            ldb: 2,
+            ldc: 3,
+        },
+    ];
+    let batch = GemmBatch::new(ScalarKind::F64, ops, jobs).unwrap();
+    let mut keys = Vec::new();
+    let plan = GroupedPlan::<f64>::from_gemm_batch_with(
+        batch,
+        &PlanConfig::default(),
+        GroupedOptions::default(),
+        |key| {
+            keys.push(key.clone());
+            key.build::<f64>().map(Arc::new)
+        },
+    )
+    .unwrap();
+    assert_eq!(keys.len(), 2);
+    assert_eq!(keys[0].gemm_ops(), ops);
+    assert_eq!(keys[0].leading_dims(), (2, 2, 2));
+    assert_eq!(keys[1].leading_dims(), (2, 2, 3));
+    assert_ne!(keys[0], keys[1]);
+    assert_eq!(plan.selected_execution(), GroupedExecution::PerJob);
+}
+
+fn synthetic_route_row(
+    per_job_rate: f64,
+    fused_rate: f64,
+    fused_parallel_ns: f64,
+    fused_gain_margin: f64,
+    strided_runs: Option<route_select::RouteFit>,
+) -> route_select::RouteTableRow {
+    use t4a_cost::ItemFit;
+    route_select::RouteTableRow {
+        class: route_select::HostClassKey {
+            vendor: "TestVendor",
+            family: 6,
+            model: 99,
+            cpus: 16,
+        },
+        dtype: DType::F64,
+        provenance: route_select::FitProvenance {
+            corpus_digest: "synthetic-test-only",
+            campaign_commit: "test",
+            host: "synthetic-16t",
+        },
+        default_width: 1,
+        per_job: route_select::RouteFit {
+            fit: ItemFit {
+                fixed_ns: 200.0,
+                muladds_per_ns: per_job_rate,
+                parallel_ns: 1_000.0,
+                per_width_ns: 20.0,
+                slow: 0.0,
+                slow_per_width_ns: 0.0,
+                gain_margin: 0.0,
+            },
+            task_ns: 50.0,
+            per_geometry_ns: 100.0,
+            tile_muladds: 0.0,
+        },
+        fused: route_select::RouteFit {
+            fit: ItemFit {
+                fixed_ns: 500.0,
+                muladds_per_ns: fused_rate,
+                parallel_ns: fused_parallel_ns,
+                per_width_ns: 10.0,
+                slow: 0.0,
+                slow_per_width_ns: 0.0,
+                gain_margin: fused_gain_margin,
+            },
+            task_ns: 10.0,
+            per_geometry_ns: 20.0,
+            tile_muladds: 1024.0,
+        },
+        strided_runs,
+    }
+}
+
+#[test]
+fn host_row_lookup_matches_cpu_class_and_dtype() {
+    let row = synthetic_route_row(10.0, 10.0, 1_000.0, 0.05, None);
+    let table = [row];
+    let exact = t4a_cost::CpuClass {
+        vendor: "TestVendor".into(),
+        family: 6,
+        model: 99,
+        cpus: 16,
+    };
+    let wrong_cpus = t4a_cost::CpuClass {
+        cpus: 32,
+        ..exact.clone()
+    };
+    assert_eq!(route_select::row_in(&table, &exact, DType::F64), Some(&row));
+    assert_eq!(route_select::row_in(&table, &exact, DType::C64), None);
+    assert_eq!(route_select::row_in(&table, &wrong_cpus, DType::F64), None);
+}
+
+#[test]
+fn auto_selection_uses_fitted_row_width_margin_and_eligibility() {
+    // Dominant job (32^3 = 32768) + 4 tiny jobs (2^3 = 8): largest_share ~ 0.999.
+    // At width 1, per_job wins (lower fixed_ns and equal serial rate).
+    // At width 16, fused splits the dominant job into 32 tiles and beats per_job.
+    let mut jobs = vec![GemmJob::compact(
+        GemmOps {
+            a: Trans::N,
+            b: Trans::N,
+        },
+        [0, 0, 0],
+        32,
+        32,
+        32,
+    )];
+    for i in 0..4 {
+        jobs.push(GemmJob::compact(
+            GemmOps {
+                a: Trans::N,
+                b: Trans::N,
+            },
+            [0, 0, 32 * 32 + 4 * i],
+            2,
+            2,
+            2,
+        ));
+    }
+    let batch = GemmBatch::new(
+        ScalarKind::F64,
+        GemmOps {
+            a: Trans::N,
+            b: Trans::N,
+        },
+        jobs,
+    )
+    .unwrap();
+    let row = synthetic_route_row(10.0, 10.0, 500.0, 0.05, None);
+    let cfg = PlanConfig::default();
+
+    // Width 1 -> PerJob.
+    let p1 = GroupedPlan::<f64>::prepare_batch_with(
+        batch.clone(),
+        GroupedOptions::default().with_expected_width(1),
+    )
+    .unwrap();
+    let plan_w1 = GroupedPlan::<f64>::with_children_and_row(
+        p1,
+        [Op::Identity; 3],
+        &cfg,
+        false,
+        Some(&row),
+        |k| k.build::<f64>().map(Arc::new),
+    )
+    .unwrap();
+    assert_eq!(plan_w1.selected_execution(), GroupedExecution::PerJob);
+
+    // Width 16 -> Fused, stored in the plan; execution runs Fused even on Exec::serial().
+    let p16 = GroupedPlan::<f64>::prepare_batch_with(
+        batch.clone(),
+        GroupedOptions::default().with_expected_width(16),
+    )
+    .unwrap();
+    let plan_w16 = GroupedPlan::<f64>::with_children_and_row(
+        p16,
+        [Op::Identity; 3],
+        &cfg,
+        false,
+        Some(&row),
+        |k| k.build::<f64>().map(Arc::new),
+    )
+    .unwrap();
+    assert_eq!(plan_w16.selected_execution(), GroupedExecution::Fused);
+
+    let a = vec![1.0; plan_w16.required_lhs_len()];
+    let b = vec![2.0; plan_w16.required_rhs_len()];
+    let mut out_w1 = vec![0.0; plan_w1.required_out_len()];
+    let mut out_w16 = vec![0.0; plan_w16.required_out_len()];
+    let r1 = plan_w1
+        .execute_into(&mut Exec::serial(), 1.0, &a, &b, &mut out_w1)
+        .unwrap();
+    let r16 = plan_w16
+        .execute_into(&mut Exec::serial(), 1.0, &a, &b, &mut out_w16)
+        .unwrap();
+    assert_eq!(r1, GroupedRoute::Serial);
+    assert!(matches!(r16, GroupedRoute::Fused(_)));
+    assert_eq!(out_w1, out_w16);
+
+    // A high gain_margin prevents switching to Fused.
+    let conservative = synthetic_route_row(10.0, 10.0, 500.0, 10.0, None);
+    let p_cons = GroupedPlan::<f64>::prepare_batch_with(
+        batch.clone(),
+        GroupedOptions::default().with_expected_width(16),
+    )
+    .unwrap();
+    let plan_cons = GroupedPlan::<f64>::with_children_and_row(
+        p_cons,
+        [Op::Identity; 3],
+        &cfg,
+        false,
+        Some(&conservative),
+        |k| k.build::<f64>().map(Arc::new),
+    )
+    .unwrap();
+    assert_eq!(plan_cons.selected_execution(), GroupedExecution::PerJob);
+
+    // Ineligible for Fused (caller-supplied children or partition) -> Auto falls
+    // back to PerJob without failing.
+    let p_supplied = GroupedPlan::<f64>::prepare_batch_with(
+        batch.clone(),
+        GroupedOptions::default().with_expected_width(16),
+    )
+    .unwrap();
+    let plan_supplied = GroupedPlan::<f64>::with_children_and_row(
+        p_supplied,
+        [Op::Identity; 3],
+        &cfg,
+        true,
+        Some(&row),
+        |k| k.build::<f64>().map(Arc::new),
+    )
+    .unwrap();
+    assert_eq!(plan_supplied.selected_execution(), GroupedExecution::PerJob);
+
+    let partitioned = PlanConfig {
+        partition: Some(tcontract::Partition::StaticGrid {
+            pin: None,
+            align_c_lines: false,
+        }),
+        ..PlanConfig::default()
+    };
+    let p_part = GroupedPlan::<f64>::prepare_batch_with(
+        batch.clone(),
+        GroupedOptions::default().with_expected_width(16),
+    )
+    .unwrap();
+    let plan_part = GroupedPlan::<f64>::with_children_and_row(
+        p_part,
+        [Op::Identity; 3],
+        &partitioned,
+        false,
+        Some(&row),
+        |k| k.build::<f64>().map(Arc::new),
+    )
+    .unwrap();
+    assert_eq!(plan_part.selected_execution(), GroupedExecution::PerJob);
+
+    // StridedRuns wins when fitted faster and the batch has strided runs.
+    let sr_fit = route_select::RouteFit {
+        fit: t4a_cost::ItemFit {
+            fixed_ns: 10.0,
+            muladds_per_ns: 100.0,
+            parallel_ns: 10.0,
+            per_width_ns: 1.0,
+            slow: 0.0,
+            slow_per_width_ns: 0.0,
+            gain_margin: 0.05,
+        },
+        task_ns: 1.0,
+        per_geometry_ns: 1.0,
+        tile_muladds: 0.0,
+    };
+    let sr_row = synthetic_route_row(10.0, 10.0, 5_000.0, 0.05, Some(sr_fit));
+    let p_sr = GroupedPlan::<f64>::prepare_batch_with(
+        batch,
+        GroupedOptions::default().with_expected_width(1),
+    )
+    .unwrap();
+    let plan_sr = GroupedPlan::<f64>::with_children_and_row(
+        p_sr,
+        [Op::Identity; 3],
+        &cfg,
+        false,
+        Some(&sr_row),
+        |k| k.build::<f64>().map(Arc::new),
+    )
+    .unwrap();
+    assert_eq!(plan_sr.selected_execution(), GroupedExecution::StridedRuns);
+    assert_eq!(plan_sr.strided_runs().len(), 1);
+    let mut out_sr = vec![0.0; plan_sr.required_out_len()];
+    plan_sr
+        .execute_into(&mut Exec::serial(), 1.0, &a, &b, &mut out_sr)
+        .unwrap();
+    assert_eq!(out_sr, out_w1);
 }

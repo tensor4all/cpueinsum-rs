@@ -28,6 +28,8 @@ repository = "https://github.com/tensor4all/cpueinsum-rs"
 tcontract = { version = "0.23.0", default-features = false }
 tcontract-kernel = { version = "0.18.1", default-features = false }
 tcontract-exec = "0.18.0"
+# Cost-model types (`CpuClass`, `ItemFit`, `ItemTime`) shared across providers (#80).
+t4a-cost = "0.1.0"
 # The grouped-GEMM job descriptor (tensor4all/tcontract-rs#209): `GroupedPlan` takes
 # its strided-run partition from `GemmBatch::runs` (#78).
 t4a-desc = "0.1.1"

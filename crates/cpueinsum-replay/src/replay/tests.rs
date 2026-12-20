@@ -82,3 +82,60 @@ fn a_sample_lasts_at_least_a_millisecond() {
     .unwrap_err();
     assert!(err.contains("route changed"), "{err}");
 }
+
+#[test]
+fn kernel_route_rows_match_reference_and_skip_unavailable_runs() {
+    let pool = threadteam::Pool::builder()
+        .threads(2)
+        .acquire_timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let team = pool.into_team(2).unwrap();
+    let mut exec = Exec::from_token(team.exec(2), None, BatchPolicy::default());
+
+    // Without a strided run, `strided_runs` reports Unavailable; `per_job` and `fused` match exactly.
+    for fresh in [false, true] {
+        let mut cell = Cell::<f64>::new_with_width(jobs(), fresh, 2).unwrap();
+        let (obs, out) = cell.call(Row::StridedRuns, &mut exec, true).unwrap();
+        assert!(obs.unavailable_reason().is_some(), "{obs:?}");
+        assert!(out.is_none());
+        for row in [Row::PerJob, Row::Fused] {
+            let (obs, out) = cell.call(row, &mut exec, true).unwrap();
+            assert_eq!(
+                matches!(obs, Observed::Native(cpueinsum::GroupedRoute::Fused(_))),
+                row == Row::Fused
+            );
+            assert_eq!(
+                mismatch(&out.unwrap(), &cell.reference()),
+                None,
+                "{row:?} fresh={fresh}"
+            );
+        }
+    }
+
+    // With a strided run of three 2x3x2 jobs, all three kernel-route rows execute and match.
+    let run_jobs = vec![
+        GroupedGemmJob::new(0, 0, 0, 2, 3, 2),
+        GroupedGemmJob::new(6, 6, 4, 2, 3, 2),
+        GroupedGemmJob::new(12, 12, 8, 2, 3, 2),
+    ];
+    for fresh in [false, true] {
+        let mut real = Cell::<f64>::new_with_width(run_jobs.clone(), fresh, 2).unwrap();
+        let mut complex = Cell::<Complex64>::new_with_width(run_jobs.clone(), fresh, 2).unwrap();
+        for name in ["per_job", "strided_runs", "fused"] {
+            let row = Row::of(name).unwrap();
+            let got = real.call(row, &mut exec, true).unwrap().1.unwrap();
+            assert_eq!(
+                mismatch(&got, &real.reference()),
+                None,
+                "f64 {name} fresh={fresh}"
+            );
+            let got = complex.call(row, &mut exec, true).unwrap().1.unwrap();
+            assert_eq!(
+                mismatch(&got, &complex.reference()),
+                None,
+                "c64 {name} fresh={fresh}"
+            );
+        }
+    }
+}

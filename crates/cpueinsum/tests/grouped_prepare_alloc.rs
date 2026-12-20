@@ -14,8 +14,10 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
+use cpueinsum::t4a_desc::gemm::{GemmBatch, GemmJob, GemmOps, Trans};
+use cpueinsum::t4a_desc::ScalarKind;
 use cpueinsum::tcontract::Plan;
-use cpueinsum::{GroupedGemmJob, GroupedPlan};
+use cpueinsum::{GroupedExecution, GroupedGemmJob, GroupedOptions, GroupedPlan};
 
 struct Counting;
 
@@ -105,10 +107,9 @@ fn one_child_per_distinct_geometry_keeps_allocation_requests_constant() {
 
     let (_, (_, shared_one)) = shared[0];
     for (count, (calls, bytes)) in &shared {
-        // One child plus a fixed set of descriptor and summary tables. A single
-        // job forms no strided run, so it allocates one request fewer.
-        let expected = if *count == 1 { 13 } else { 14 };
-        assert_eq!(*calls, expected, "shared geometry, {count} jobs");
+        // One child plus a fixed set of descriptor and summary tables (summary
+        // run coverage is streamed without allocating a run vector).
+        assert_eq!(*calls, 13, "shared geometry, {count} jobs");
         assert!(
             *bytes <= shared_one + per_job * (count - 1),
             "one child plus compact metadata, {count} jobs: {bytes} bytes"
@@ -185,5 +186,73 @@ fn the_run_partition_adds_a_constant_number_of_requests() {
     let (_, first) = measured[0];
     for (count, calls) in &measured {
         assert_eq!(*calls, first, "{count} jobs");
+    }
+}
+
+/// Allocation requests and requested bytes of one `GemmBatch` preparation.
+fn prepare_gemm_batch(
+    batch: GemmBatch,
+    options: GroupedOptions,
+) -> (usize, usize, GroupedPlan<f64>) {
+    let calls = CALLS.with(Cell::get);
+    let bytes = BYTES.with(Cell::get);
+    ARMED.with(|armed| armed.set(1));
+    let plan = GroupedPlan::<f64>::from_gemm_batch(batch, &Default::default(), options).unwrap();
+    ARMED.with(|armed| armed.set(0));
+    (
+        CALLS.with(Cell::get) - calls,
+        BYTES.with(Cell::get) - bytes,
+        plan,
+    )
+}
+
+#[test]
+fn gemm_batch_auto_with_empty_table_matches_per_job_allocations_on_run_capable_batch() {
+    let ops = GemmOps {
+        a: Trans::N,
+        b: Trans::N,
+    };
+    let mut single_calls = None;
+    for count in [1usize, 5, 17] {
+        // Constant-stride same-geometry jobs: for count >= 2 this forms one
+        // batched strided run covering 100% of the batch.
+        let jobs: Vec<_> = (0..count)
+            .map(|i| GemmJob::compact(ops, [4 * i, 4 * i, 4 * i], 2, 2, 2))
+            .collect();
+        let batch = GemmBatch::new(ScalarKind::F64, ops, jobs).unwrap();
+
+        let (auto_calls, auto_bytes, auto_plan) =
+            prepare_gemm_batch(batch.clone(), GroupedOptions::default());
+        let (per_job_calls, per_job_bytes, per_job_plan) = prepare_gemm_batch(
+            batch,
+            GroupedOptions::default().with_execution(GroupedExecution::PerJob),
+        );
+
+        assert_eq!(auto_plan.selected_execution(), GroupedExecution::PerJob);
+        assert_eq!(per_job_plan.selected_execution(), GroupedExecution::PerJob);
+        if count >= 2 {
+            assert_eq!(
+                auto_plan.summary().run_coverage,
+                1.0,
+                "descriptor must be run-capable ({count} jobs)"
+            );
+        }
+        // With FITTED_ROWS empty, Auto falls back to PerJob without collecting
+        // a run vector for eligibility or summary.
+        assert_eq!(
+            auto_calls, per_job_calls,
+            "Auto must match PerJob allocation count ({count} jobs)"
+        );
+        assert_eq!(
+            auto_bytes, per_job_bytes,
+            "Auto must match PerJob requested bytes ({count} jobs)"
+        );
+        match single_calls {
+            None => single_calls = Some(auto_calls),
+            Some(base) => assert_eq!(
+                auto_calls, base,
+                "run-capable GemmBatch ({count} jobs) must not allocate extra run vectors vs 1 job"
+            ),
+        }
     }
 }
