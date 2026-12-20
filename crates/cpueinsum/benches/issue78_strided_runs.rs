@@ -83,7 +83,7 @@ fn main() {
 
     let pool = threadteam::Pool::builder()
         .threads(threads)
-        .pin_participants(false)
+        .proc_bind(&[threadteam::ProcBind::Unpinned])
         .acquire_timeout(Duration::from_secs(10))
         .build()
         .unwrap();

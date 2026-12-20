@@ -2,7 +2,7 @@
 
 `BatchStrategy::Auto` already selects work-weighted lanes for per-job groups without batched strided runs when the call pays for more than one thread (`GroupedPlan::lane_decision`). The fixed-input test `a_dominant_job_gets_a_wide_lane` assigns 15 slots to the dominant job and one slot to the lane holding the other 15 jobs. The child backend can use fewer threads than its lane grants. This is the existing behavior relevant to [#46](https://github.com/tensor4all/cpueinsum-rs/issues/46), not a fused-route decision.
 
-[#80](https://github.com/tensor4all/cpueinsum-rs/issues/80) tracks a separate prepare-time choice of kernel route. Since #118, `GroupedOptions::with_execution` exposes three routes over the pinned `tcontract` 0.22.0:
+[#80](https://github.com/tensor4all/cpueinsum-rs/issues/80) tracks a separate prepare-time choice of kernel route. Since #118, `GroupedOptions::with_execution` exposes three routes over the pinned `tcontract` 0.23.0:
 
 - `Auto` (default): the per-job route, or per strided run when enabled. This stays the behaviour on every host class until a fitted row exists for that class.
 - `PerJob`: forces the per-job route and plans no strided run.

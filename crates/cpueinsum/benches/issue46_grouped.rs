@@ -169,7 +169,7 @@ fn main() {
     let batched_runs = plan.strided_runs().len();
     let pool = threadteam::Pool::builder()
         .threads(threads)
-        .pin_participants(false)
+        .proc_bind(&[threadteam::ProcBind::Unpinned])
         .acquire_timeout(Duration::from_secs(10))
         .build()
         .unwrap();

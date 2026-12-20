@@ -157,6 +157,10 @@ fn native_alternative_is_prepared_once_and_stays_allocation_free() {
     assert_eq!(reference, out, "the prepared native route is deterministic");
 
     // The same plan still serves the vendor loop, bitwise the same.
+    // Warm up threadteam's one-time serial placement map before measuring.
+    threadteam::Exec::serial()
+        .team(|mut team| team.external(|| ()))
+        .unwrap();
     let mut vendor = vec![0.0; 32];
     let (vendor_calls, _, route) = measure(|| {
         plan.execute_into(&mut Exec::serial(), 1.0, &a, &b, &mut vendor, &mut work)
