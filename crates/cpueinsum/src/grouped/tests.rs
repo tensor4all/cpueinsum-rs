@@ -1,6 +1,76 @@
 use super::*;
 use std::cell::Cell;
 
+/// Thread-local allocation counter for the non-empty-table `Auto` batch-path
+/// test. It counts only the armed window on the measuring thread, matching the
+/// integration allocation gates, but lives in the unit-test binary so the test
+/// can inject a synthetic fitted row without shipping one.
+mod counting_alloc {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    pub(super) struct Counting;
+
+    thread_local! {
+        static ARMED: Cell<u32> = const { Cell::new(0) };
+        static CALLS: Cell<usize> = const { Cell::new(0) };
+        static BYTES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    fn count(bytes: usize) {
+        let _ = ARMED.try_with(|armed| {
+            if armed.get() == 1 {
+                let _ = CALLS.try_with(|calls| calls.set(calls.get() + 1));
+                let _ = BYTES.try_with(|total| total.set(total.get() + bytes));
+            }
+        });
+    }
+
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            count(layout.size());
+            // SAFETY: forwarding to the system allocator with the same layout.
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            // SAFETY: the pointer came from this allocator.
+            unsafe { System.dealloc(ptr, layout) }
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            count(new_size);
+            // SAFETY: forwarding to the system allocator with the same layout.
+            unsafe { System.realloc(ptr, layout, new_size) }
+        }
+    }
+
+    #[global_allocator]
+    static GLOBAL: Counting = Counting;
+
+    struct Armed;
+
+    impl Drop for Armed {
+        fn drop(&mut self) {
+            ARMED.with(|armed| armed.set(0));
+        }
+    }
+
+    pub(super) fn measure<T>(f: impl FnOnce() -> T) -> (T, usize, usize) {
+        let calls = CALLS.with(Cell::get);
+        let bytes = BYTES.with(Cell::get);
+        ARMED.with(|armed| armed.set(1));
+        let armed = Armed;
+        let value = f();
+        drop(armed);
+        (
+            value,
+            CALLS.with(Cell::get) - calls,
+            BYTES.with(Cell::get) - bytes,
+        )
+    }
+}
+
 thread_local! {
     pub(super) static PLAN_CONSTRUCTIONS: Cell<usize> = const { Cell::new(0) };
     pub(super) static BOUNDS_VISITS: Cell<usize> = const { Cell::new(0) };
@@ -1164,6 +1234,8 @@ fn synthetic_route_row(
             corpus_digest: "synthetic-test-only",
             campaign_commit: "test",
             host: "synthetic-16t",
+            cpu_mhz: 3000,
+            nproc: 16,
         },
         default_width: 1,
         per_job: route_select::RouteFit {
@@ -1400,4 +1472,184 @@ fn auto_selection_uses_fitted_row_width_margin_and_eligibility() {
         .execute_into(&mut Exec::serial(), 1.0, &a, &b, &mut out_sr)
         .unwrap();
     assert_eq!(out_sr, out_w1);
+}
+
+fn run_capable_batch(count: usize) -> GemmBatch {
+    let ops = GemmOps {
+        a: Trans::N,
+        b: Trans::N,
+    };
+    let jobs: Vec<_> = (0..count)
+        .map(|i| GemmJob::compact(ops, [4 * i, 4 * i, 4 * i], 2, 2, 2))
+        .collect();
+    GemmBatch::new(ScalarKind::F64, ops, jobs).unwrap()
+}
+
+fn prepare_batch_plan(
+    batch: GemmBatch,
+    options: GroupedOptions,
+    row: Option<&route_select::RouteTableRow>,
+) -> (GroupedPlan<f64>, usize, usize) {
+    let cfg = PlanConfig::default();
+    let (plan, calls, bytes) = counting_alloc::measure(|| {
+        let prepared = GroupedPlan::<f64>::prepare_batch_with(batch, options).unwrap();
+        GroupedPlan::<f64>::with_children_and_row(
+            prepared,
+            [Op::Identity; 3],
+            &cfg,
+            false,
+            row,
+            |key| key.build::<f64>().map(Arc::new),
+        )
+        .unwrap()
+    });
+    (plan, calls, bytes)
+}
+
+#[test]
+fn gemm_batch_auto_non_empty_row_allocation_matches_the_selected_route() {
+    // A row whose fitted predictions select PerJob at width 1 must not add
+    // allocations to the batch path relative to the forced PerJob route, and
+    // the empty-table Auto path must match it too.
+    let per_job_row = synthetic_route_row(10.0, 10.0, 5_000.0, 0.05, None);
+    // A high gain margin keeps the same row on PerJob.
+    let conservative_row = synthetic_route_row(10.0, 100.0, 0.0, 10.0, None);
+    for count in [1usize, 5, 17] {
+        let (empty_plan, empty_calls, empty_bytes) = prepare_batch_plan(
+            run_capable_batch(count),
+            GroupedOptions::default().with_expected_width(1),
+            None,
+        );
+        let (per_job_plan, per_job_calls, per_job_bytes) = prepare_batch_plan(
+            run_capable_batch(count),
+            GroupedOptions::default()
+                .with_expected_width(1)
+                .with_execution(GroupedExecution::PerJob),
+            None,
+        );
+        let (auto_plan, auto_calls, auto_bytes) = prepare_batch_plan(
+            run_capable_batch(count),
+            GroupedOptions::default().with_expected_width(1),
+            Some(&per_job_row),
+        );
+        let (margin_plan, margin_calls, margin_bytes) = prepare_batch_plan(
+            run_capable_batch(count),
+            GroupedOptions::default().with_expected_width(16),
+            Some(&conservative_row),
+        );
+        for (label, plan) in [
+            ("empty-table Auto", &empty_plan),
+            ("forced PerJob", &per_job_plan),
+            ("non-empty-table Auto", &auto_plan),
+            ("margin-guarded Auto", &margin_plan),
+        ] {
+            assert_eq!(
+                plan.selected_execution(),
+                GroupedExecution::PerJob,
+                "{label} ({count} jobs)"
+            );
+        }
+        assert_eq!(empty_calls, per_job_calls, "empty Auto ({count} jobs)");
+        assert_eq!(empty_bytes, per_job_bytes, "empty Auto ({count} jobs)");
+        assert_eq!(auto_calls, per_job_calls, "non-empty Auto ({count} jobs)");
+        assert_eq!(auto_bytes, per_job_bytes, "non-empty Auto ({count} jobs)");
+        assert_eq!(
+            margin_calls, per_job_calls,
+            "margin-guarded Auto ({count} jobs)"
+        );
+        assert_eq!(
+            margin_bytes, per_job_bytes,
+            "margin-guarded Auto ({count} jobs)"
+        );
+    }
+
+    // When a non-empty row selects StridedRuns, the batch path must allocate
+    // exactly like the forced StridedRuns route (it builds the same run
+    // children and items), and it must actually plan the run.
+    let sr_fit = route_select::RouteFit {
+        fit: t4a_cost::ItemFit {
+            fixed_ns: 10.0,
+            muladds_per_ns: 100.0,
+            parallel_ns: 10.0,
+            per_width_ns: 1.0,
+            slow: 0.0,
+            slow_per_width_ns: 0.0,
+            gain_margin: 0.05,
+        },
+        task_ns: 1.0,
+        per_geometry_ns: 1.0,
+        tile_muladds: 0.0,
+    };
+    let sr_row = synthetic_route_row(10.0, 10.0, 5_000.0, 0.05, Some(sr_fit));
+    for count in [2usize, 5, 17] {
+        let (auto_plan, auto_calls, auto_bytes) = prepare_batch_plan(
+            run_capable_batch(count),
+            GroupedOptions::default().with_expected_width(1),
+            Some(&sr_row),
+        );
+        let (forced_plan, forced_calls, forced_bytes) = prepare_batch_plan(
+            run_capable_batch(count),
+            GroupedOptions::default()
+                .with_expected_width(1)
+                .with_execution(GroupedExecution::StridedRuns),
+            None,
+        );
+        assert_eq!(
+            auto_plan.selected_execution(),
+            GroupedExecution::StridedRuns,
+            "non-empty Auto selects StridedRuns ({count} jobs)"
+        );
+        assert_eq!(
+            forced_plan.selected_execution(),
+            GroupedExecution::StridedRuns
+        );
+        assert_eq!(auto_plan.strided_runs().len(), 1, "{count} jobs");
+        assert_eq!(forced_plan.strided_runs().len(), 1, "{count} jobs");
+        assert_eq!(
+            auto_calls, forced_calls,
+            "non-empty Auto StridedRuns allocations ({count} jobs)"
+        );
+        assert_eq!(
+            auto_bytes, forced_bytes,
+            "non-empty Auto StridedRuns bytes ({count} jobs)"
+        );
+    }
+
+    // When a non-empty row selects Fused, the batch path must allocate exactly
+    // like the forced Fused route. Warm up tcontract's lazy fused state first so
+    // neither measured arm pays its one-time initialization.
+    let fused_row = synthetic_route_row(10.0, 100.0, 0.0, 0.05, None);
+    let _ = prepare_batch_plan(
+        run_capable_batch(1),
+        GroupedOptions::default().with_execution(GroupedExecution::Fused),
+        None,
+    );
+    for count in [1usize, 5, 17] {
+        let (auto_plan, auto_calls, auto_bytes) = prepare_batch_plan(
+            run_capable_batch(count),
+            GroupedOptions::default().with_expected_width(16),
+            Some(&fused_row),
+        );
+        let (forced_plan, forced_calls, forced_bytes) = prepare_batch_plan(
+            run_capable_batch(count),
+            GroupedOptions::default()
+                .with_expected_width(16)
+                .with_execution(GroupedExecution::Fused),
+            None,
+        );
+        assert_eq!(
+            auto_plan.selected_execution(),
+            GroupedExecution::Fused,
+            "non-empty Auto selects Fused ({count} jobs)"
+        );
+        assert_eq!(forced_plan.selected_execution(), GroupedExecution::Fused);
+        assert_eq!(
+            auto_calls, forced_calls,
+            "non-empty Auto Fused allocations ({count} jobs)"
+        );
+        assert_eq!(
+            auto_bytes, forced_bytes,
+            "non-empty Auto Fused bytes ({count} jobs)"
+        );
+    }
 }

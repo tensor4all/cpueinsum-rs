@@ -13,7 +13,7 @@ Standard library only (no NumPy/SciPy required).
 Example:
     python3 benchmarks/issue80/fit_routes.py \
         --vendor GenuineIntel --family 6 --model 85 --cpus 96 \
-        --default-width 16 \
+        --host-mhz 2500 --nproc 96 --default-width 16 \
         export-xeon9242.json
 """
 
@@ -384,9 +384,14 @@ def main(argv: Sequence[str]) -> int:
     parser.add_argument("--family", required=True, type=int, help="t4a_cost::CpuClass family")
     parser.add_argument("--model", required=True, type=int, help="t4a_cost::CpuClass model")
     parser.add_argument("--cpus", required=True, type=int, help="t4a_cost::CpuClass logical CPUs")
+    parser.add_argument("--host-mhz", required=True, type=int, help="CPU MHz recorded on the measurement host")
+    parser.add_argument("--nproc", required=True, type=int, help="logical CPU count recorded on the measurement host")
     parser.add_argument("--default-width", type=int, default=1, help="default width when caller omits hint")
     parser.add_argument("--emit-rust", action="store_true", help="emit Rust RouteTableRow source")
     args = parser.parse_args(argv)
+    if args.host_mhz <= 0 or args.nproc <= 0:
+        print("error: --host-mhz and --nproc must be positive", file=sys.stderr)
+        return 2
 
     data = load_exports(args.exports)
     if len(data["hosts"]) != 1:
@@ -399,6 +404,10 @@ def main(argv: Sequence[str]) -> int:
     timings: Dict[Tuple[str, str, int, str], float] = data["timings"]
 
     dtypes = sorted({dt for (dt, _, _, _) in timings})
+    print(
+        f"provenance: host={host} cpu_mhz={args.host_mhz} nproc={args.nproc} "
+        f"corpus_digest={corpus_digest} campaign_commit={commit}"
+    )
     rust_rows = []
 
     for dtype in dtypes:
@@ -441,7 +450,7 @@ def main(argv: Sequence[str]) -> int:
         sr_fit = _fit_route_params(strided_samples, is_fused=False) if strided_samples else None
 
         regrets: List[float] = []
-        over_10pct: List[Tuple[str, int, str, str, float, float, float]] = []
+        over_10pct: List[Tuple[str, int, str, str, float, float, float, str]] = []
         for (cid, width), rmap in sorted(by_call_width.items()):
             if "per_job" not in rmap or len(rmap) < 2:
                 continue
@@ -452,7 +461,15 @@ def main(argv: Sequence[str]) -> int:
             regret = (auto_ns / best_ns) - 1.0 if best_ns > 0 else 0.0
             regrets.append(regret)
             if regret > 0.10:
-                over_10pct.append((cid, width, chosen, best_route, auto_ns, best_ns, regret))
+                # The forced-route rows that replay timed ok are the eligibility
+                # signal: an absent forced row was refused/unavailable for this
+                # call, so Auto could not pick it there.
+                eligible = ",".join(
+                    route for route in ("fused", "strided_runs") if route in rmap
+                ) or "none"
+                over_10pct.append(
+                    (cid, width, chosen, best_route, auto_ns, best_ns, regret, eligible)
+                )
 
         regrets.sort()
         print(f"=== host={host} dtype={dtype} calls={len(regrets)} ===")
@@ -463,10 +480,11 @@ def main(argv: Sequence[str]) -> int:
             f"max={quantile(regrets, 1.00):.4f} "
             f"over_10pct={len(over_10pct)}"
         )
-        for cid, w, chosen, best_r, auto_ns, best_ns, reg in over_10pct:
+        for cid, w, chosen, best_r, auto_ns, best_ns, reg, eligible in over_10pct:
             print(
                 f"  >10%: call={cid} w={w} auto={chosen}({auto_ns:.1f}ns) "
-                f"best={best_r}({best_ns:.1f}ns) regret={reg * 100:.1f}%"
+                f"best={best_r}({best_ns:.1f}ns) regret={reg * 100:.1f}% "
+                f"eligible={eligible}"
             )
 
         sr_block = (
@@ -489,6 +507,8 @@ def main(argv: Sequence[str]) -> int:
             + f'            corpus_digest: "{corpus_digest}",\n'
             + f'            campaign_commit: "{commit}",\n'
             + f'            host: "{host}",\n'
+            + f"            cpu_mhz: {args.host_mhz},\n"
+            + f"            nproc: {args.nproc},\n"
             + "        },\n"
             + f"        default_width: {args.default_width},\n"
             + format_route_fit("per_job", pj_fit)

@@ -29,6 +29,12 @@ pub(crate) struct FitProvenance {
     /// Human-readable description of the host class.
     #[allow(dead_code)]
     pub host: &'static str,
+    /// CPU MHz recorded on the measurement host.
+    #[allow(dead_code)]
+    pub cpu_mhz: u32,
+    /// Logical CPU count recorded on the measurement host.
+    #[allow(dead_code)]
+    pub nproc: usize,
 }
 
 /// Static host-class key matched against [`t4a_cost::CpuClass`].
@@ -142,9 +148,11 @@ pub(crate) struct RouteEligibility {
 /// accepted A/A-gated `cpueinsum-benchmark#18` corpus timings.
 ///
 /// Currently empty: neither the M4 Max nor the Xeon 9242 campaign leg passed
-/// its A/A gate (`cpueinsum-benchmark#24`), so no host has accepted corpus
-/// timings yet. Regenerate rows with `benchmarks/issue80/fit_routes.py` once
-/// an exclusive-host run passes the gate.
+/// its A/A gate (`cpueinsum-benchmark#24`), and the evo2 measurement for #128
+/// is still pending, so no host has accepted corpus timings yet. Regenerate
+/// rows with `benchmarks/issue80/fit_routes.py` once an exclusive-host run
+/// passes the gate; `docs/worklogs/grouped-auto-route.md` records the missing
+/// `(CpuClass, DType)` rows and the required provenance.
 pub(crate) const FITTED_ROWS: &[RouteTableRow] = &[];
 
 /// Look up the fitted row for `class` and `dtype` in `table`.

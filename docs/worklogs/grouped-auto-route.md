@@ -57,21 +57,75 @@ kernel-route selection.
    ```sh
    python3 benchmarks/issue80/fit_routes.py \
        --vendor <vendor_id> --family <family> --model <model> --cpus <cpus> \
-       --default-width <w> --emit-rust \
+       --host-mhz <MHz> --nproc <logical-cpus> --default-width <w> --emit-rust \
        export-<host>.json
    ```
-4. Check the emitted rows (including `corpus_digest`, `campaign_commit`, and
-   `host`) into `FITTED_ROWS` in
+   The fitter prints the provenance line it puts into each row
+   (`host`, `cpu_mhz`, `nproc`, `corpus_digest`, `campaign_commit`) and, for
+   every call with >10% regret, the forced-route eligibility signal
+   (`eligible=fused,strided_runs`; a route absent from that list was refused or
+   unavailable on that call, so its forced replay row was skipped).
+4. Check the emitted rows (including `corpus_digest`, `campaign_commit`,
+   `host`, `cpu_mhz`, and `nproc`) into `FITTED_ROWS` in
    `crates/cpueinsum/src/grouped/route_select.rs`, and record the regret table
-   and >10% calls in the PR.
+   and >10% calls below.
+
+## Status for #128: rows still missing
+
+`FITTED_ROWS` is still empty. No accepted `cpueinsum-replay-export/1` corpus
+export exists yet, so no `(CpuClass, DType)` row is checked in and no regret
+claim is made. The selector logic, width dependence, margin guard, eligibility
+rules, non-empty-table allocation path, and fallback path are pinned by
+deterministic tests in `crates/cpueinsum/src/grouped/tests.rs`.
+
+Missing rows, one per `(CpuClass, DType)` host class we run:
+
+| host class | DType | status |
+|---|---|---|
+| evo2 (EVO-X2, AMD Ryzen AI MAX+ 395, 16 cores / 32 logical CPUs; exact `vendor`/`family`/`model`/`cpus` from `CpuClass::detect` on the host) | `DType::F64` | missing — pending evo2 measurement |
+| evo2 (same `CpuClass`) | `DType::C64` | missing — pending evo2 measurement |
+
+No other host class has accepted corpus timings either. `F32`/`C32` are not in
+the replay corpus (`symtn-gemm-trace/1` records `F64` and `C64`), so no row is
+expected for them until the corpus carries them; those dtypes keep the fallback
+behaviour.
+
+Measurement request for the bench lead (one cell = one `sbatch --exclusive`):
+
+- **What:** `cpueinsum-replay run` with
+  `--rows per_job,fused,strided_runs,auto` and `cpueinsum-replay verify` on the
+  same grid, across widths 1, 4, 8 and the full host width (32 logical CPUs on
+  evo2), then `cpueinsum-replay export` for both dtypes (`float64` and
+  `complex128`) with `--campaign-commit <revision>`.
+- **Revision:** the `cpueinsum-rs` commit carrying this worklog's PR (the
+  revision whose replay rows and fitter provenance are being fitted; record its
+  exact SHA as `--campaign-commit`).
+- **Conditions:** evo2 exclusive (`sbatch --exclusive`), performance governor,
+  boost off, quiet host; each cell records host, CPU MHz, `nproc`, and commit.
+  Fit with `benchmarks/issue80/fit_routes.py` using the recorded host
+  `CpuClass`, `--host-mhz`, `--nproc`, and `--emit-rust`.
+
+## >10% regret list (Auto vs. best fixed route)
+
+Pending the evo2 measurement; there is no export to evaluate yet. When filled,
+list every call whose Auto time is more than 10% above the best fixed route on
+that call, with the forced-route eligibility signal from the timed rows:
+
+| dtype | width | call | Auto route | Auto ns | best fixed route | best ns | regret | eligible forced routes |
+|---|---:|---|---|---:|---|---:|---:|---|
+| _none yet_ | | | | | | | | |
+
+Eligibility means the forced `fused` / `strided_runs` replay row timed `ok` for
+that call; a missing forced row was skipped as unavailable, so Auto could not
+select it. The fitter's output line format is
+`>10%: call=... w=... auto=...(ns) best=...(ns) regret=...% eligible=...`.
 
 ## Why `FITTED_ROWS` is currently empty
 
 The route campaign (`tensor4all/cpueinsum-benchmark#18`) did not produce
 accepted timings for fitting: the M4 Max leg was inconclusive and the
 [Xeon 9242 outcome](https://github.com/tensor4all/cpueinsum-benchmark/pull/24)
-records an A/A gate failure and leaves the run data uncommitted. Without
-accepted timings from an exclusive, performance-governor, boost-off host, no
-fitted row is checked in and no corpus regret claim is made. The selector logic,
-width dependence, margin guard, eligibility rules, and fallback path are pinned
-by deterministic unit tests in `crates/cpueinsum/src/grouped/tests.rs`.
+records an A/A gate failure and leaves the run data uncommitted. The evo2
+measurement requested for #128 has not produced rows yet. Without accepted
+timings from an exclusive, performance-governor, boost-off host, no fitted row
+is checked in and no corpus regret claim is made.

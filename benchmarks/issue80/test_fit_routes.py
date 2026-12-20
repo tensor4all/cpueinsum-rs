@@ -140,17 +140,57 @@ class FitRoutesEligibilityTests(unittest.TestCase):
                         "99",
                         "--cpus",
                         "16",
+                        "--host-mhz",
+                        "3200",
+                        "--nproc",
+                        "16",
                         "--default-width",
                         "1",
                         str(export_path),
                     ]
                 )
+            emit_buf = io.StringIO()
+            with contextlib.redirect_stdout(emit_buf):
+                emit_rc = fit_routes.main(
+                    [
+                        "--vendor",
+                        "TestVendor",
+                        "--family",
+                        "6",
+                        "--model",
+                        "99",
+                        "--cpus",
+                        "16",
+                        "--host-mhz",
+                        "3200",
+                        "--nproc",
+                        "16",
+                        "--default-width",
+                        "1",
+                        "--emit-rust",
+                        str(export_path),
+                    ]
+                )
         self.assertEqual(rc, 0)
+        self.assertEqual(emit_rc, 0)
         out = buf.getvalue()
+        emitted = emit_buf.getvalue()
+        self.assertIn(
+            "provenance: host=test-host cpu_mhz=3200 nproc=16 corpus_digest=",
+            out,
+            out,
+        )
         # `bad_sr` must be predicted as `strided_runs` and reported as >10%
-        # regret (200%), NOT masked by `run_job_coverage: None`.
+        # regret (200%), NOT masked by `run_job_coverage: None`; the
+        # forced-route rows timed ok are the eligibility signal.
         self.assertIn("over_10pct=1", out, out)
-        self.assertIn("call=bad_sr w=1 auto=strided_runs(1500.0ns) best=per_job(500.0ns) regret=200.0%", out)
+        self.assertIn(
+            "call=bad_sr w=1 auto=strided_runs(1500.0ns) best=per_job(500.0ns) "
+            "regret=200.0% eligible=fused,strided_runs",
+            out,
+        )
+        self.assertIn("cpu_mhz: 3200,", emitted)
+        self.assertIn("nproc: 16,", emitted)
 
 
 if __name__ == "__main__":
