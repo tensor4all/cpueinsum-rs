@@ -367,7 +367,8 @@ pub enum GroupedExecution {
 pub struct GroupedSummary {
     /// Number of original jobs, including zero-work jobs.
     pub job_count: usize,
-    /// Number of distinct `(m, k, n)` geometries.
+    /// Number of distinct `(m, k, n, lda, ldb, ldc)` geometries (or `(m, k, n)`
+    /// for compact [`GroupedGemmJob`] batches).
     pub distinct_geometries: usize,
     /// Ascending distribution of per-job `m * k * n` work.
     pub job_work: Vec<u128>,
@@ -415,7 +416,8 @@ impl GroupedOptions {
     /// A *strided run* is a maximal contiguous sequence of jobs, in the
     /// caller's order, with the same full [`t4a_desc::gemm::GemmShape`] —
     /// `(rows, contracted, cols)` and leading dimensions `(lda, ldb, ldc)`
-    /// (which reduce to `(rows, contracted, cols)` for compact
+    /// (determined by `(rows, contracted, cols)` as
+    /// `(max(rows, 1), max(contracted, 1), max(rows, 1))` for compact
     /// [`GroupedGemmJob`] batches) — whose `lhs`, `rhs` and `out` offsets each
     /// advance by one constant stride, with a non-overlapping positive output
     /// stride (at least `rows * cols` for compact jobs). The partition is
