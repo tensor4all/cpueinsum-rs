@@ -175,7 +175,7 @@ dependencies = [
 
 [[package]]
 name = "cpueinsum"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "num-complex",
  "rand",
@@ -191,7 +191,7 @@ dependencies = [
 
 [[package]]
 name = "cpueinsum-bench"
-version = "0.5.0"
+version = "0.21.0"
 dependencies = [
  "cpueinsum",
  "num-complex",
@@ -200,7 +200,7 @@ dependencies = [
 
 [[package]]
 name = "cpueinsum-blas"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "blas-src",
  "cblas-sys",
@@ -219,7 +219,7 @@ dependencies = [
 
 [[package]]
 name = "cpueinsum-capi"
-version = "0.5.0"
+version = "0.21.0"
 dependencies = [
  "cpueinsum",
  "num-complex",
@@ -229,7 +229,7 @@ dependencies = [
 
 [[package]]
 name = "cpueinsum-replay"
-version = "0.1.0"
+version = "0.21.0"
 dependencies = [
  "blas-src",
  "cpueinsum",
