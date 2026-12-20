@@ -5,8 +5,12 @@ use core::mem::MaybeUninit;
 use std::fmt;
 use std::time::{Duration, Instant};
 
+use cpueinsum::tcontract::api::Op;
 use cpueinsum::tcontract::PlanConfig;
-use cpueinsum::{BatchPolicy, BatchStrategy, Exec, GroupedGemmJob};
+use cpueinsum::{
+    BatchPolicy, BatchStrategy, Error, Exec, GroupedError, GroupedExecution, GroupedGemmJob,
+    GroupedOptions,
+};
 use cpueinsum_blas::BlasScalar;
 use num_complex::Complex64;
 
@@ -25,8 +29,20 @@ pub const EXACTNESS: &str = "Inputs are small integers: lhs re = (i mod 7) - 3, 
 /// Largest magnitude of one product component the fill can produce.
 pub const PRODUCT_BOUND: f64 = 7.0;
 
-/// The rows a cell can declare, in default order.
+/// The default rows a cell declares when `--rows` is omitted.
 pub const ROWS: [&str; 5] = ["sequential", "outer", "auto", "inner", "blas"];
+
+/// Every row name this binary accepts through `--rows`.
+pub const ALL_ROWS: [&str; 8] = [
+    "sequential",
+    "outer",
+    "auto",
+    "inner",
+    "blas",
+    "per_job",
+    "strided_runs",
+    "fused",
+];
 
 /// A declared route.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,12 +51,18 @@ pub enum Row {
     Sequential,
     /// ... under `Outer`.
     Outer,
-    /// ... under `Auto` (today's selector).
+    /// ... under `Auto` (prepare-time kernel route + work-weighted lanes).
     Auto,
     /// ... under `Inner`.
     Inner,
     /// `cpueinsum_blas::GroupedPlan` under `Sequential` (the vendor loop).
     Blas,
+    /// `cpueinsum::GroupedPlan` with forced `GroupedExecution::PerJob` under `Auto`.
+    PerJob,
+    /// `cpueinsum::GroupedPlan` with forced `GroupedExecution::StridedRuns` under `Auto`.
+    StridedRuns,
+    /// `cpueinsum::GroupedPlan` with forced `GroupedExecution::Fused` under `Auto`.
+    Fused,
 }
 
 impl Row {
@@ -52,6 +74,9 @@ impl Row {
             "auto" => Row::Auto,
             "inner" => Row::Inner,
             "blas" => Row::Blas,
+            "per_job" => Row::PerJob,
+            "strided_runs" => Row::StridedRuns,
+            "fused" => Row::Fused,
             _ => return None,
         })
     }
@@ -60,7 +85,7 @@ impl Row {
         match self {
             Row::Sequential | Row::Blas => BatchStrategy::Sequential,
             Row::Outer => BatchStrategy::Outer,
-            Row::Auto => BatchStrategy::Auto,
+            Row::Auto | Row::PerJob | Row::StridedRuns | Row::Fused => BatchStrategy::Auto,
             Row::Inner => BatchStrategy::Inner,
         }
     }
@@ -73,6 +98,8 @@ pub enum Observed {
     Native(cpueinsum::GroupedRoute),
     /// The vendor row.
     Blas(cpueinsum_blas::GroupedRoute),
+    /// A forced kernel route (`strided_runs` or `fused`) was unavailable for this call.
+    Unavailable(&'static str),
 }
 
 impl Observed {
@@ -83,6 +110,15 @@ impl Observed {
             Observed::Blas(cpueinsum_blas::GroupedRoute::Native(_))
         )
     }
+
+    /// A forced kernel route was refused at preparation because the call cannot
+    /// be served by that route (e.g., `strided_runs` on a call with no run).
+    pub fn unavailable_reason(self) -> Option<&'static str> {
+        match self {
+            Observed::Unavailable(reason) => Some(reason),
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Display for Observed {
@@ -90,6 +126,7 @@ impl fmt::Display for Observed {
         match self {
             Observed::Native(r) => write!(f, "{r:?}"),
             Observed::Blas(r) => write!(f, "{r:?}"),
+            Observed::Unavailable(reason) => write!(f, "unavailable({reason})"),
         }
     }
 }
@@ -190,7 +227,7 @@ pub fn mismatch<T: Elem>(got: &[T], want: &[T]) -> Option<String> {
         .map(|i| format!("element {i}: {:?} != {:?}", got[i], want[i]))
 }
 
-/// One call's buffers and both prepared plans, built once and shared by every
+/// One call's buffers and prepared plans, built once and shared by every
 /// row of the call.
 pub struct Cell<T: Elem> {
     jobs: Vec<GroupedGemmJob>,
@@ -201,14 +238,34 @@ pub struct Cell<T: Elem> {
     fresh_out: Vec<MaybeUninit<T>>,
     work: Vec<T>,
     native: cpueinsum::GroupedPlan<T>,
+    per_job: Option<cpueinsum::GroupedPlan<T>>,
+    strided_runs: Option<Result<cpueinsum::GroupedPlan<T>, &'static str>>,
+    fused: Option<Result<cpueinsum::GroupedPlan<T>, &'static str>>,
     blas: cpueinsum_blas::GroupedPlan<T>,
 }
 
 impl<T: Elem> Cell<T> {
     /// Prepare `jobs`; `fresh` replays a never-read destination.
+    #[cfg(test)]
     pub fn new(jobs: Vec<GroupedGemmJob>, fresh: bool) -> Result<Self, String> {
+        Self::new_with_width(jobs, fresh, 0)
+    }
+
+    /// Prepare `jobs` with an expected execution width hint for `Auto`.
+    pub fn new_with_width(
+        jobs: Vec<GroupedGemmJob>,
+        fresh: bool,
+        expected_width: usize,
+    ) -> Result<Self, String> {
         let config = PlanConfig::default();
-        let native = cpueinsum::GroupedPlan::<T>::new(&jobs, &config).map_err(|e| e.to_string())?;
+        let auto_opts = GroupedOptions::default().with_expected_width(expected_width);
+        let native = cpueinsum::GroupedPlan::<T>::new_with_options(
+            &jobs,
+            [Op::Identity; 3],
+            &config,
+            auto_opts,
+        )
+        .map_err(|e| e.to_string())?;
         let blas =
             cpueinsum_blas::GroupedPlan::<T>::new(&jobs, &config).map_err(|e| e.to_string())?;
         let out_len = native.required_out_len();
@@ -226,8 +283,75 @@ impl<T: Elem> Cell<T> {
             jobs,
             fresh,
             native,
+            per_job: None,
+            strided_runs: None,
+            fused: None,
             blas,
         })
+    }
+
+    /// Ensure the lazily-built forced-route plan for `row` is prepared.
+    fn ensure_forced_plan(&mut self, row: Row) -> Result<Option<&'static str>, String> {
+        let config = PlanConfig::default();
+        match row {
+            Row::PerJob => {
+                if self.per_job.is_none() {
+                    let opts = GroupedOptions::default().with_execution(GroupedExecution::PerJob);
+                    let plan = cpueinsum::GroupedPlan::<T>::new_with_options(
+                        &self.jobs,
+                        [Op::Identity; 3],
+                        &config,
+                        opts,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    self.per_job = Some(plan);
+                }
+                Ok(None)
+            }
+            Row::StridedRuns => {
+                if self.strided_runs.is_none() {
+                    let opts =
+                        GroupedOptions::default().with_execution(GroupedExecution::StridedRuns);
+                    let res = match cpueinsum::GroupedPlan::<T>::new_with_options(
+                        &self.jobs,
+                        [Op::Identity; 3],
+                        &config,
+                        opts,
+                    ) {
+                        Ok(plan) => Ok(plan),
+                        Err(Error::Grouped(GroupedError::StridedRunsUnavailable { reason })) => {
+                            Err(reason)
+                        }
+                        Err(e) => return Err(e.to_string()),
+                    };
+                    self.strided_runs = Some(res);
+                }
+                Ok(self
+                    .strided_runs
+                    .as_ref()
+                    .and_then(|r| r.as_ref().err().copied()))
+            }
+            Row::Fused => {
+                if self.fused.is_none() {
+                    let opts = GroupedOptions::default().with_execution(GroupedExecution::Fused);
+                    let res = match cpueinsum::GroupedPlan::<T>::new_with_options(
+                        &self.jobs,
+                        [Op::Identity; 3],
+                        &config,
+                        opts,
+                    ) {
+                        Ok(plan) => Ok(plan),
+                        Err(Error::Grouped(GroupedError::FusedUnavailable { reason })) => {
+                            Err(reason)
+                        }
+                        Err(e) => return Err(e.to_string()),
+                    };
+                    self.fused = Some(res);
+                }
+                Ok(self.fused.as_ref().and_then(|r| r.as_ref().err().copied()))
+            }
+            _ => Ok(None),
+        }
     }
 
     /// The definition's result for this call.
@@ -243,11 +367,20 @@ impl<T: Elem> Cell<T> {
         exec: &mut Exec<'_>,
         keep: bool,
     ) -> Result<(Observed, Option<Vec<T>>), String> {
+        if let Some(reason) = self.ensure_forced_plan(row)? {
+            return Ok((Observed::Unavailable(reason), None));
+        }
         let mut exec = exec
             .reborrow()
             .with_batch_policy(BatchPolicy::new(row.strategy()));
         let (one, zero) = (T::ONE, T::default());
         let (a, b, work) = (&self.a[..], &self.b[..], &mut self.work[..]);
+        let native_plan = match row {
+            Row::PerJob => self.per_job.as_ref().unwrap(),
+            Row::StridedRuns => self.strided_runs.as_ref().unwrap().as_ref().unwrap(),
+            Row::Fused => self.fused.as_ref().unwrap().as_ref().unwrap(),
+            _ => &self.native,
+        };
         if self.fresh {
             if keep {
                 self.fresh_out.fill(MaybeUninit::new(T::nan()));
@@ -260,8 +393,7 @@ impl<T: Elem> Cell<T> {
                     .map_err(|e| e.to_string())?;
                 (w, Observed::Blas(r))
             } else {
-                let (w, r) = self
-                    .native
+                let (w, r) = native_plan
                     .execute_uninit(&mut exec, one, a, b, zero, storage)
                     .map_err(|e| e.to_string())?;
                 (w, Observed::Native(r))
@@ -278,7 +410,7 @@ impl<T: Elem> Cell<T> {
                 .map(Observed::Blas)
                 .map_err(|e| e.to_string())?
         } else {
-            self.native
+            native_plan
                 .execute_into_accum(&mut exec, one, a, b, zero, out)
                 .map(Observed::Native)
                 .map_err(|e| e.to_string())?

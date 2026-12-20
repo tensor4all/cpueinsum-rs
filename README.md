@@ -97,30 +97,47 @@ one thread and up to 16³ at eight, and loses at 32³ on eight threads (see the
 
 `GroupedOptions::with_execution` fixes the kernel route when the plan is built
 (cpueinsum-rs#80). It is separate from the `Exec` batch policy, which only
-places lanes.
+places lanes. `GroupedPlan::selected_execution` reports the concrete decision
+stored in the plan; execution never re-decides.
 
-- `GroupedExecution::Auto` (the default) is today's route: one child per job,
-  or per strided run when those are enabled, with lanes placed as above. A
-  fitted route table, one row per host class, would let `Auto` pick a route
-  from the prepare-time `GroupedSummary`. No such row exists for any host yet
-  (the timings are tensor4all/cpueinsum-benchmark#18), so `Auto` keeps the
-  per-job behaviour and never picks `Fused` on its own.
+- `GroupedExecution::Auto` (the default) evaluates the prepare-time
+  `GroupedSummary` against offline-fitted `t4a-cost` rows (`RouteTableRow` /
+  `ItemFit` / `ItemTime`) keyed by `(CpuClass, DType)`, at the optional
+  `GroupedOptions::with_expected_width` hint (or the row's default width), and
+  picks the eligible route with the lowest predicted time (requiring any
+  non-`PerJob` route to beat `PerJob` by more than its `gain_margin`). With no
+  fitted row for the host class — the current state while
+  tensor4all/cpueinsum-benchmark#18 has no accepted corpus timings — `Auto`
+  keeps today's per-job behaviour (or batched strided runs when
+  `with_strided_runs(true)` is set).
 - `GroupedExecution::PerJob` forces one child per job and plans no strided
   run. Use it to pin the legacy route, for example as a reference.
+- `GroupedExecution::StridedRuns` forces the batched strided-run route
+  (cpueinsum-rs#78) regardless of `with_strided_runs`. If the batch forms no
+  batched strided run, preparation refuses it with
+  `GroupedError::StridedRunsUnavailable`, before any output write.
 - `GroupedExecution::Fused` runs the whole batch as one tcontract
   `FusedGemmPlan`, which schedules its own work list over the call's threads
-  and reports `GroupedRoute::Fused`. It needs identity ops, built-in children
-  (not `from_prepared_with`) and a `PlanConfig` without a `partition`. A plan
-  that does not meet these is refused when it is built, with
+  and reports `GroupedRoute::Fused`. For `GroupedGemmJob` plans it needs
+  identity ops (use `GroupedPlan::from_gemm_batch` for BLAS `N`/`T`/`C` ops and
+  per-job leading dimensions), built-in children (not `from_prepared_with` or
+  `from_gemm_batch_with`) and a `PlanConfig` without a `partition`. A plan that
+  does not meet these is refused when it is built, with
   `GroupedError::FusedUnavailable` or a tcontract config error, so no output is
   ever written.
+
+`GroupedPlan::from_gemm_batch` (and `from_gemm_batch_with`) accepts the
+device-neutral `t4a_desc::gemm::GemmBatch` descriptor (tensor4all/tcontract-rs#209)
+with per-job `(lda, ldb, ldc)` and per-call `N`/`T`/`C` ops alongside the
+compact `GroupedGemmJob` compatibility constructors.
 
 Every route computes the same products. On integer-valued inputs, where every
 sum is exact, they agree bit for bit; the unit tests in `grouped/tests.rs`
 check this for all four scalar types. On other inputs they agree to rounding.
 No route is claimed to be faster here; the
-[decision record](docs/worklogs/grouped-auto-route.md) explains why `Auto`
-does not choose yet.
+[decision record](docs/worklogs/grouped-auto-route.md) explains the fitting
+workflow (`cpueinsum-replay` + `benchmarks/issue80/fit_routes.py`) and why no
+host row is shipped yet.
 
 The shared-input overwrite/accumulation example lives in
 [`GroupedPlan`'s executable rustdoc](crates/cpueinsum/src/grouped.rs), checked

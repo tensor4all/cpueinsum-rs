@@ -197,7 +197,9 @@ pub(crate) fn select_with_row(
         };
     };
     let width = expected_width.unwrap_or(row.default_width).max(1);
-    let per_job_ns = row.per_job.predict_ns(summary, total_work, width, is_complex);
+    let per_job_ns = row
+        .per_job
+        .predict_ns(summary, total_work, width, is_complex);
     let mut best_route = GroupedExecution::PerJob;
     let mut best_ns = per_job_ns;
 
