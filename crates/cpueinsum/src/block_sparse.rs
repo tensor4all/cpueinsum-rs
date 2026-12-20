@@ -5,7 +5,11 @@ use std::marker::PhantomData;
 
 pub use t4a_desc::block_sparse::{BlockSparseDesc, BlockSparseError};
 
-use crate::Scalar;
+use crate::{Exec, Scalar};
+
+mod lower;
+use lower::LayoutPlan;
+pub use lower::{BlockSparseLowering, BlockSparseStorage, BlockSparseStructure};
 
 /// Incompatible descriptors or mode labels for a binary contraction.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -33,6 +37,42 @@ pub enum BlockSparseContractError {
     /// Every descriptor must use the plan's scalar kind (or the same input kind for pattern inference).
     #[error("scalar kind mismatch for {0}")]
     Scalar(&'static str),
+    /// Checked arithmetic overflowed while lowering the contraction.
+    #[error("block-sparse contraction overflowed while computing {what}")]
+    Overflow {
+        /// The checked quantity.
+        what: &'static str,
+    },
+    /// An operand buffer is shorter than its descriptor requires.
+    #[error("block-sparse {operand} buffer has {have} elements, {needed} needed")]
+    Length {
+        /// Operand name.
+        operand: &'static str,
+        /// Elements required.
+        needed: usize,
+        /// Elements supplied.
+        have: usize,
+    },
+    /// Caller-owned scratch is too short for the prepared plan.
+    #[error("block-sparse scratch has {have} elements, {needed} needed")]
+    ScratchLength {
+        /// Elements required.
+        needed: usize,
+        /// Elements supplied.
+        have: usize,
+    },
+    /// Team-local storage requires a persistent Team with a workspace.
+    #[error("team-local block-sparse storage requires a persistent Team with a workspace")]
+    UnavailableTeam,
+    /// Team placed-buffer allocation failed.
+    #[error("team-local block-sparse storage allocation failed: {0}")]
+    Placement(#[from] threadteam::PlacementAllocError),
+    /// A reusable grouped child could not be prepared.
+    #[error("block-sparse grouped execution preparation failed: {message}")]
+    Build {
+        /// Underlying error text.
+        message: String,
+    },
 }
 
 use BlockSparseContractError as Error;
@@ -41,11 +81,39 @@ use BlockSparseContractError as Error;
 #[derive(Debug)]
 pub struct BlockSparsePlan<T: Scalar> {
     pairs: Vec<Vec<(usize, usize)>>,
+    desc_a: BlockSparseDesc,
+    desc_b: BlockSparseDesc,
+    desc_d: BlockSparseDesc,
+    layout: LayoutPlan<T>,
+    structure: BlockSparseStructure,
     scalar: PhantomData<T>,
 }
 
 impl<T: Scalar> BlockSparsePlan<T> {
     /// Match input blocks onto the supplied output blocks without extending the pattern.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use cpueinsum::block_sparse::{BlockSparseDesc, BlockSparsePlan, BlockSparseStorage};
+    /// use cpueinsum::Exec;
+    /// use t4a_desc::ScalarKind;
+    /// // A(i, k) B(k, j) -> D(i, j), one 2x2 block per operand.
+    /// let a = BlockSparseDesc::new(ScalarKind::F64, vec![1, 1], vec![2, 2],
+    ///     vec![0, 0], vec![0], None)?;
+    /// let b = BlockSparseDesc::new(ScalarKind::F64, vec![1, 1], vec![2, 2],
+    ///     vec![0, 0], vec![0], None)?;
+    /// let d = BlockSparseDesc::new(ScalarKind::F64, vec![1, 1], vec![2, 2],
+    ///     vec![0, 0], vec![0], None)?;
+    /// let plan = BlockSparsePlan::<f64>::prepare(&a, &[0, 1], &b, &[1, 2], &d, &[0, 2])?;
+    /// let mut scratch = vec![0.0; plan.scratch_len()];
+    /// let mut exec = Exec::serial();
+    /// let mut run = plan.bind(exec.reborrow(), BlockSparseStorage::Caller(&mut scratch))?;
+    /// let mut cd = vec![0.0; 4];
+    /// run.execute(1.0, &[1., 2., 3., 4.], &[1., 0., 0., 1.], 0.0, &mut cd)?;
+    /// assert_eq!(cd, [1.0, 2.0, 3.0, 4.0]);
+    /// # Ok::<(), cpueinsum::Error>(())
+    /// ```
     ///
     /// # Errors
     /// Returns [`BlockSparseContractError`] if descriptor scalar kinds, mode labels,
@@ -74,23 +142,25 @@ impl<T: Scalar> BlockSparsePlan<T> {
                 return Err(Error::Segmentation(mode));
             }
         }
-        if d.num_blocks() == 0 {
-            return Ok(Self {
-                pairs: Vec::new(),
-                scalar: PhantomData,
-            });
-        }
         let destinations: HashMap<_, _> = (0..d.num_blocks())
             .map(|i| (d.block_coords(i), i))
             .collect();
         let mut pairs = vec![Vec::new(); d.num_blocks()];
-        join.visit(a, b, |ai, bi, coords| {
-            if let Some(&di) = destinations.get(coords) {
-                pairs[di].push((ai, bi));
-            }
-        });
+        if d.num_blocks() != 0 {
+            join.visit(a, b, |ai, bi, coords| {
+                if let Some(&di) = destinations.get(coords) {
+                    pairs[di].push((ai, bi));
+                }
+            });
+        }
+        let (layout, structure) = Self::build_layout(a, modes_a, b, modes_b, d, modes_d, &pairs)?;
         Ok(Self {
             pairs,
+            desc_a: a.clone(),
+            desc_b: b.clone(),
+            desc_d: d.clone(),
+            layout,
+            structure,
             scalar: PhantomData,
         })
     }
@@ -98,6 +168,170 @@ impl<T: Scalar> BlockSparsePlan<T> {
     /// Input block index pairs in D descriptor order, each sorted by A index then B index.
     pub fn pairs_by_output(&self) -> &[Vec<(usize, usize)>] {
         &self.pairs
+    }
+
+    /// Structure report: pairs, waves, packed bytes, and jobs/work per wave.
+    pub fn structure(&self) -> &BlockSparseStructure {
+        &self.structure
+    }
+
+    /// Exact scratch element count needed by [`BlockSparseStorage::Caller`].
+    pub fn scratch_len(&self) -> usize {
+        self.structure.scratch_len
+    }
+
+    /// Bind per-run execution state to a storage choice and an [`Exec`] bundle.
+    ///
+    /// # Errors
+    /// Returns an error for a missing Team/workspace, unsupported placement,
+    /// failed placed allocation, or caller scratch shorter than [`Self::scratch_len`].
+    pub fn bind<'a, 's>(
+        &self,
+        exec: Exec<'a>,
+        storage: BlockSparseStorage<'s, T>,
+    ) -> crate::Result<BlockSparseRun<'_, 'a, 's, T>> {
+        match storage {
+            BlockSparseStorage::Caller(slice) => {
+                if slice.len() < self.scratch_len() {
+                    return Err(crate::Error::BlockSparseContract(
+                        BlockSparseContractError::ScratchLength {
+                            needed: self.scratch_len(),
+                            have: slice.len(),
+                        },
+                    ));
+                }
+                Ok(BlockSparseRun {
+                    plan: self,
+                    exec,
+                    storage: RunStorage::Caller(slice),
+                })
+            }
+            BlockSparseStorage::TeamLocal { max_mapped_bytes } => {
+                let policy = *exec.batch_policy();
+                let workspace = exec.workspace();
+                let mut token = exec.into_token();
+                let total_bytes = self
+                    .scratch_len()
+                    .checked_mul(core::mem::size_of::<T>())
+                    .ok_or(crate::Error::BlockSparseContract(
+                        BlockSparseContractError::Overflow {
+                            what: "team-local scratch bytes",
+                        },
+                    ))?;
+                let allocated = token
+                    .team(|mut t| {
+                        if !t.has_workspace() {
+                            return Err(BlockSparseContractError::UnavailableTeam);
+                        }
+                        let places = t.places().to_vec();
+                        let mut requests = Vec::new();
+                        let mut first = true;
+                        let mut i = 0usize;
+                        while i < places.len() {
+                            let node = places[i].node;
+                            let start = i;
+                            i += 1;
+                            while i < places.len() && places[i].node == node {
+                                i += 1;
+                            }
+                            let bytes = if first { total_bytes } else { 0 };
+                            first = false;
+                            requests.push(threadteam::PlacedRequest {
+                                participants: i - start,
+                                bytes,
+                            });
+                        }
+                        if places.is_empty() && total_bytes > 0 {
+                            return Err(BlockSparseContractError::UnavailableTeam);
+                        }
+                        t.allocate_placed(&requests, max_mapped_bytes)
+                            .map_err(BlockSparseContractError::from)
+                    })
+                    .map_err(|_| {
+                        crate::Error::BlockSparseContract(BlockSparseContractError::UnavailableTeam)
+                    })??;
+                let placed = if total_bytes == 0 {
+                    None
+                } else {
+                    allocated.into_iter().find(|p| p.mapped_bytes() > 0)
+                };
+                if total_bytes > 0 && placed.is_none() {
+                    return Err(crate::Error::BlockSparseContract(
+                        BlockSparseContractError::ScratchLength {
+                            needed: total_bytes,
+                            have: 0,
+                        },
+                    ));
+                }
+                let exec = Exec::from_token(token, workspace, policy);
+                Ok(BlockSparseRun {
+                    plan: self,
+                    exec,
+                    storage: RunStorage::Team {
+                        placed,
+                        marker: PhantomData,
+                    },
+                })
+            }
+        }
+    }
+}
+
+/// Per-run state of a prepared block-sparse plan: execution bundle plus scratch.
+#[derive(Debug)]
+pub struct BlockSparseRun<'p, 'a, 's, T: Scalar> {
+    plan: &'p BlockSparsePlan<T>,
+    exec: Exec<'a>,
+    storage: RunStorage<'s, T>,
+}
+
+#[derive(Debug)]
+enum RunStorage<'s, T> {
+    Caller(&'s mut [T]),
+    Team {
+        placed: Option<threadteam::PlacedBytes>,
+        marker: PhantomData<&'s mut [T]>,
+    },
+}
+
+impl<T: Scalar> BlockSparseRun<'_, '_, '_, T> {
+    /// Execute `D <- alpha * sum(A * B) + beta * C` in place on the supplied D pattern.
+    ///
+    /// # Errors
+    /// Returns an error for short operand buffers, a failed local child, or
+    /// storage that cannot be typed as the plan's scalar.
+    pub fn execute(
+        &mut self,
+        alpha: T,
+        a: &[T],
+        b: &[T],
+        beta: T,
+        cd: &mut [T],
+    ) -> crate::Result<()> {
+        let Self {
+            plan,
+            exec,
+            storage,
+        } = self;
+        match storage {
+            RunStorage::Caller(slice) => plan.run_layout(exec, slice, alpha, a, b, beta, cd),
+            RunStorage::Team { placed, .. } => {
+                let bytes = placed.as_mut().map(threadteam::PlacedBytes::as_bytes_mut);
+                let slice: &mut [T] = match bytes {
+                    Some(bytes) if !bytes.is_empty() => bytemuck::try_cast_slice_mut(bytes)
+                        .map_err(|_| {
+                            crate::Error::BlockSparseContract(
+                                BlockSparseContractError::ScratchLength {
+                                    needed: plan.scratch_len(),
+                                    have: 0,
+                                },
+                            )
+                        })?,
+                    _ => &mut [],
+                };
+                plan.run_layout(exec, slice, alpha, a, b, beta, cd)
+            }
+        }
     }
 }
 

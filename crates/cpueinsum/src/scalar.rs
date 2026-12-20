@@ -21,7 +21,9 @@ mod sealed {
 /// assert_eq!(<f64 as Scalar>::ONE, 1.0);
 /// assert_eq!(<num_complex::Complex<f32> as Scalar>::ONE.re, 1.0);
 /// ```
-pub trait Scalar: sealed::Sealed + tcontract::api::Scalar + Default + Send + Sync {
+pub trait Scalar:
+    sealed::Sealed + tcontract::api::Scalar + Default + Send + Sync + bytemuck::Pod
+{
     /// The multiplicative identity.
     const ONE: Self;
 }

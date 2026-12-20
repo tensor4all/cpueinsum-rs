@@ -1,0 +1,705 @@
+use cpueinsum::block_sparse::{
+    BlockSparseDesc, BlockSparseLowering, BlockSparsePlan, BlockSparseStorage,
+};
+use cpueinsum::strided_view::{StridedView, StridedViewMut};
+use cpueinsum::{contract_into, Exec, Scalar};
+use num_complex::{Complex32, Complex64};
+use t4a_desc::ScalarKind;
+
+trait TestScalar:
+    Scalar + core::ops::Mul<Output = Self> + core::ops::Add<Output = Self> + core::ops::AddAssign
+{
+    fn from_i64(n: i64) -> Self;
+}
+
+macro_rules! impl_real {
+    ($($t:ty),*) => {$(
+        impl TestScalar for $t {
+            fn from_i64(n: i64) -> Self { n as $t }
+        }
+    )*};
+}
+macro_rules! impl_complex {
+    ($($t:ty),*) => {$(
+        impl TestScalar for $t {
+            fn from_i64(n: i64) -> Self { Self::new(n as _, 0.0) }
+        }
+    )*};
+}
+impl_real!(f32, f64);
+impl_complex!(Complex32, Complex64);
+
+fn kind<T: Scalar>() -> ScalarKind {
+    match T::STORAGE {
+        cpueinsum::tcontract::api::DType::F32 => ScalarKind::F32,
+        cpueinsum::tcontract::api::DType::F64 => ScalarKind::F64,
+        cpueinsum::tcontract::api::DType::C32 => ScalarKind::C32,
+        cpueinsum::tcontract::api::DType::C64 => ScalarKind::C64,
+    }
+}
+
+fn packed_desc<T: Scalar>(
+    sections: Vec<usize>,
+    extents: Vec<usize>,
+    coords: &[Vec<usize>],
+) -> BlockSparseDesc {
+    let mut per_mode: Vec<Vec<usize>> = Vec::new();
+    let mut cursor = 0;
+    for &s in &sections {
+        per_mode.push(extents[cursor..cursor + s].to_vec());
+        cursor += s;
+    }
+    let mut offsets = Vec::new();
+    let mut at = 0usize;
+    for coord in coords {
+        offsets.push(at);
+        let mut len = 1usize;
+        for (mode, &c) in coord.iter().enumerate() {
+            len *= per_mode[mode][c];
+        }
+        at += len;
+    }
+    let flat: Vec<usize> = coords.iter().flatten().copied().collect();
+    BlockSparseDesc::new(kind::<T>(), sections, extents, flat, offsets, None).unwrap()
+}
+
+fn packed_desc_with_offsets<T: Scalar>(
+    sections: Vec<usize>,
+    extents: Vec<usize>,
+    coords: &[Vec<usize>],
+    offsets: Vec<usize>,
+) -> BlockSparseDesc {
+    let flat: Vec<usize> = coords.iter().flatten().copied().collect();
+    BlockSparseDesc::new(kind::<T>(), sections, extents, flat, offsets, None).unwrap()
+}
+
+fn strides_original(desc: &BlockSparseDesc, block: usize) -> Vec<usize> {
+    if let Some(s) = desc.block_strides(block) {
+        return s.to_vec();
+    }
+    let mut out = Vec::new();
+    let mut stride = 1usize;
+    for mode in 0..desc.num_modes() {
+        out.push(stride);
+        stride *= desc.block_extent(block, mode);
+    }
+    out
+}
+
+fn iter_block_indices(desc: &BlockSparseDesc, block: usize, mut f: impl FnMut(usize, Vec<usize>)) {
+    let n = desc.num_modes();
+    let extents: Vec<usize> = desc.block_extents(block).collect();
+    if extents.contains(&0) {
+        return;
+    }
+    let strides = strides_original(desc, block);
+    let base = desc.block_offset(block);
+    let mut coords = vec![0usize; n];
+    loop {
+        let mut idx = base;
+        for mode in 0..n {
+            idx += coords[mode] * strides[mode];
+        }
+        f(idx, coords.clone());
+        let mut mode = 0;
+        loop {
+            if mode == n {
+                return;
+            }
+            coords[mode] += 1;
+            if coords[mode] < extents[mode] {
+                break;
+            }
+            coords[mode] = 0;
+            mode += 1;
+        }
+    }
+}
+
+fn mode_dims(desc: &BlockSparseDesc) -> Vec<usize> {
+    (0..desc.num_modes())
+        .map(|m| desc.mode_section_extents(m).iter().sum())
+        .collect()
+}
+
+fn section_starts(desc: &BlockSparseDesc, mode: usize) -> Vec<usize> {
+    let mut starts = vec![0usize];
+    let mut at = 0;
+    for &e in desc.mode_section_extents(mode) {
+        at += e;
+        starts.push(at);
+    }
+    starts
+}
+
+fn densify<T: Copy + Default>(desc: &BlockSparseDesc, data: &[T]) -> (Vec<usize>, Vec<T>) {
+    let dims = mode_dims(desc);
+    let mut dst_strides = Vec::new();
+    let mut total = 1usize;
+    for &d in &dims {
+        dst_strides.push(total);
+        total *= d;
+    }
+    let starts: Vec<Vec<usize>> = (0..desc.num_modes())
+        .map(|m| section_starts(desc, m))
+        .collect();
+    let mut out = vec![T::default(); total];
+    for block in 0..desc.num_blocks() {
+        let c = desc.block_coords(block);
+        iter_block_indices(desc, block, |idx, local| {
+            let mut dst = 0usize;
+            for mode in 0..desc.num_modes() {
+                dst += (starts[mode][c[mode]] + local[mode]) * dst_strides[mode];
+            }
+            out[dst] = data[idx];
+        });
+    }
+    (dims, out)
+}
+
+fn make_data<T: TestScalar>(desc: &BlockSparseDesc, seed: i64, sentinel: i64) -> Vec<T> {
+    let touched = {
+        let mut v = vec![false; desc.required_len()];
+        for block in 0..desc.num_blocks() {
+            iter_block_indices(desc, block, |idx, _| v[idx] = true);
+        }
+        v
+    };
+    (0..desc.required_len())
+        .map(|i| {
+            if touched[i] {
+                T::from_i64(((i as i64 * 7 + seed) % 11) - 5)
+            } else {
+                T::from_i64(sentinel)
+            }
+        })
+        .collect()
+}
+
+fn check_case<T: TestScalar>(
+    a: &BlockSparseDesc,
+    modes_a: &[i32],
+    b: &BlockSparseDesc,
+    modes_b: &[i32],
+    d: &BlockSparseDesc,
+    modes_d: &[i32],
+    alpha: i64,
+    beta: i64,
+    seed: i64,
+) {
+    let adata = make_data::<T>(a, seed, 99);
+    let bdata = make_data::<T>(b, seed + 3, 99);
+    let d_initial = make_data::<T>(d, seed + 5, 99);
+    let mut dbuf = d_initial.clone();
+
+    let plan = BlockSparsePlan::<T>::prepare(a, modes_a, b, modes_b, d, modes_d).unwrap();
+    let mut scratch = vec![T::default(); plan.scratch_len()];
+    let mut exec = Exec::serial();
+    {
+        let mut run = plan
+            .bind(exec.reborrow(), BlockSparseStorage::Caller(&mut scratch))
+            .unwrap();
+        run.execute(
+            T::from_i64(alpha),
+            &adata,
+            &bdata,
+            T::from_i64(beta),
+            &mut dbuf,
+        )
+        .unwrap();
+    }
+
+    let (a_dims, a_dense) = densify(a, &adata);
+    let (b_dims, b_dense) = densify(b, &bdata);
+    let (d_dims, c_dense) = densify(d, &d_initial);
+    let a_strides: Vec<isize> = {
+        let mut s = Vec::new();
+        let mut at = 1isize;
+        for &e in &a_dims {
+            s.push(at);
+            at *= e as isize;
+        }
+        s
+    };
+    let b_strides: Vec<isize> = {
+        let mut s = Vec::new();
+        let mut at = 1isize;
+        for &e in &b_dims {
+            s.push(at);
+            at *= e as isize;
+        }
+        s
+    };
+    let d_strides: Vec<isize> = {
+        let mut s = Vec::new();
+        let mut at = 1isize;
+        for &e in &d_dims {
+            s.push(at);
+            at *= e as isize;
+        }
+        s
+    };
+    let la: Vec<i64> = modes_a.iter().map(|&m| m as i64).collect();
+    let lb: Vec<i64> = modes_b.iter().map(|&m| m as i64).collect();
+    let ld: Vec<i64> = modes_d.iter().map(|&m| m as i64).collect();
+    let mut product = vec![T::default(); c_dense.len()];
+    let av = StridedView::new(&a_dense, &a_dims, &a_strides, 0).unwrap();
+    let bv = StridedView::new(&b_dense, &b_dims, &b_strides, 0).unwrap();
+    let mut pv = StridedViewMut::new(&mut product, &d_dims, &d_strides, 0).unwrap();
+    contract_into(&mut Exec::serial(), &av, &la, &bv, &lb, &mut pv, &ld).unwrap();
+
+    let (_, got) = densify(d, &dbuf);
+    let mut pattern = vec![false; c_dense.len()];
+    for block in 0..d.num_blocks() {
+        let c = d.block_coords(block);
+        let starts: Vec<Vec<usize>> = (0..d.num_modes()).map(|m| section_starts(d, m)).collect();
+        let extents: Vec<usize> = d.block_extents(block).collect();
+        if extents.contains(&0) {
+            continue;
+        }
+        let nd = d.num_modes();
+        let mut local = vec![0usize; nd];
+        loop {
+            let mut idx = 0usize;
+            for mode in 0..nd {
+                idx += (starts[mode][c[mode]] + local[mode]) * d_strides[mode] as usize;
+            }
+            pattern[idx] = true;
+            let mut mode = 0;
+            loop {
+                if mode == nd {
+                    break;
+                }
+                local[mode] += 1;
+                if local[mode] < extents[mode] {
+                    break;
+                }
+                local[mode] = 0;
+                mode += 1;
+            }
+            if mode == nd {
+                break;
+            }
+        }
+    }
+    for i in 0..got.len() {
+        if !pattern[i] {
+            continue;
+        }
+        let expected = T::from_i64(alpha) * product[i] + T::from_i64(beta) * c_dense[i];
+        assert_eq!(got[i], expected, "element {i}");
+    }
+
+    // Storage outside D's block footprints must be untouched.
+    let mut touched = vec![false; d.required_len()];
+    for block in 0..d.num_blocks() {
+        iter_block_indices(d, block, |idx, _| touched[idx] = true);
+    }
+    for i in 0..d.required_len() {
+        if !touched[i] {
+            assert_eq!(dbuf[i], d_initial[i], "untouched element {i}");
+        }
+    }
+}
+
+#[test]
+fn abelian_like_pattern_matches_dense() {
+    // Three sections per mode with extents [1, 2, 1]; blocks allowed where the
+    // charge indices sum to 0 mod 3.
+    let ext = vec![1, 2, 1];
+    let mut a_coords = Vec::new();
+    let mut b_coords = Vec::new();
+    let mut d_coords = Vec::new();
+    for x in 0..3 {
+        for y in 0..3 {
+            if (x + y) % 3 == 0 {
+                a_coords.push(vec![x, y]);
+                b_coords.push(vec![y, x]);
+                d_coords.push(vec![x, x]);
+            }
+        }
+    }
+    // Ensure D has an unreachable block too.
+    if !d_coords.contains(&vec![1, 1]) {
+        d_coords.push(vec![1, 1]);
+    }
+    let a = packed_desc::<f64>(vec![3, 3], [ext.clone(), ext.clone()].concat(), &a_coords);
+    let b = packed_desc::<f64>(vec![3, 3], [ext.clone(), ext.clone()].concat(), &b_coords);
+    let d = packed_desc::<f64>(vec![3, 3], [ext.clone(), ext.clone()].concat(), &d_coords);
+    check_case::<f64>(&a, &[0, 1], &b, &[1, 2], &d, &[0, 2], 2, -1, 1);
+}
+
+#[test]
+fn random_pattern_all_dtypes_and_beta_zero_nan() {
+    // A fixed small random-like pattern over 2x2 sections with unit extents,
+    // plus an explicit unreachable D block.
+    let a_coords = vec![vec![0, 1], vec![0, 0], vec![1, 1], vec![1, 0]];
+    let b_coords = vec![vec![1, 0], vec![0, 0], vec![0, 1], vec![1, 1]];
+    let d_coords = vec![vec![0, 0], vec![1, 1], vec![0, 1]];
+    let sections = vec![2, 2];
+    let ext_a = vec![2, 1, 1, 3];
+    let ext_b = vec![1, 3, 2, 1];
+    let ext_d = vec![2, 1, 2, 1];
+    let a = packed_desc::<f64>(sections.clone(), ext_a.clone(), &a_coords);
+    let b = packed_desc::<f64>(sections.clone(), ext_b.clone(), &b_coords);
+    let d = packed_desc::<f64>(sections.clone(), ext_d.clone(), &d_coords);
+    check_case::<f64>(&a, &[0, 1], &b, &[1, 2], &d, &[0, 2], 3, 2, 2);
+
+    macro_rules! all {
+        ($t:ty) => {{
+            let a = packed_desc::<$t>(sections.clone(), ext_a.clone(), &a_coords);
+            let b = packed_desc::<$t>(sections.clone(), ext_b.clone(), &b_coords);
+            let d = packed_desc::<$t>(sections.clone(), ext_d.clone(), &d_coords);
+            check_case::<$t>(&a, &[0, 1], &b, &[1, 2], &d, &[0, 2], 2, -3, 4);
+        }};
+    }
+    all!(f32);
+    all!(f64);
+    all!(Complex32);
+    all!(Complex64);
+
+    // beta = 0 must not read old C (NaN sentinel).
+    let a = packed_desc::<f64>(sections.clone(), ext_a.clone(), &a_coords);
+    let b = packed_desc::<f64>(sections.clone(), ext_b.clone(), &b_coords);
+    let d = packed_desc::<f64>(sections.clone(), ext_d.clone(), &d_coords);
+    let adata = make_data::<f64>(&a, 1, 0);
+    let bdata = make_data::<f64>(&b, 2, 0);
+    let mut dbuf = vec![f64::NAN; d.required_len()];
+    for block in 0..d.num_blocks() {
+        iter_block_indices(&d, block, |idx, _| dbuf[idx] = f64::NAN);
+    }
+    let plan = BlockSparsePlan::<f64>::prepare(&a, &[0, 1], &b, &[1, 2], &d, &[0, 2]).unwrap();
+    let mut scratch = vec![0.0; plan.scratch_len()];
+    let mut exec = Exec::serial();
+    plan.bind(exec.reborrow(), BlockSparseStorage::Caller(&mut scratch))
+        .unwrap()
+        .execute(1.0, &adata, &bdata, 0.0, &mut dbuf)
+        .unwrap();
+    for block in 0..d.num_blocks() {
+        iter_block_indices(&d, block, |idx, _| assert!(!dbuf[idx].is_nan()));
+    }
+}
+
+#[test]
+fn direct_and_packed_mode_layouts() {
+    let sections = vec![2, 2];
+    let ext_a = vec![1, 2, 2, 1];
+    let ext_b = vec![2, 1, 1, 2];
+    let ext_d = vec![1, 2, 1, 2];
+    let a_coords = vec![vec![0, 1], vec![1, 0]];
+    let b_coords = vec![vec![1, 0], vec![0, 1]];
+    let d_coords = vec![vec![0, 0], vec![1, 1]];
+
+    // Direct: descriptor orders already match M/K and K/N matricization.
+    let a = packed_desc::<f64>(sections.clone(), ext_a.clone(), &a_coords);
+    let b = packed_desc::<f64>(sections.clone(), ext_b.clone(), &b_coords);
+    let d = packed_desc::<f64>(sections.clone(), ext_d.clone(), &d_coords);
+    let plan = BlockSparsePlan::<f64>::prepare(&a, &[0, 1], &b, &[1, 2], &d, &[0, 2]).unwrap();
+    assert_eq!(
+        plan.scratch_len(),
+        0,
+        "direct layout should need no scratch"
+    );
+    check_case::<f64>(&a, &[0, 1], &b, &[1, 2], &d, &[0, 2], 1, 0, 3);
+
+    // Permuted A modes [1, 0]: A needs packing while B and D stay direct.
+    let ext_perm = vec![2, 1, 1, 2];
+    let a_perm = packed_desc::<f64>(sections.clone(), ext_perm, &a_coords);
+    let plan = BlockSparsePlan::<f64>::prepare(&a_perm, &[1, 0], &b, &[1, 2], &d, &[0, 2]).unwrap();
+    assert!(plan.structure().packed_bytes > 0);
+    check_case::<f64>(&a_perm, &[1, 0], &b, &[1, 2], &d, &[0, 2], 1, 0, 3);
+}
+
+#[test]
+fn merged_k_and_ragged_waves() {
+    let a_coords = vec![vec![0, 0], vec![0, 1]];
+    let b_coords = vec![vec![0, 0], vec![1, 0]];
+    let d_coords = vec![vec![0, 0]];
+
+    // Equal contracted sections [2, 2] merge into one GEMM.
+    let sections_a = vec![1, 2];
+    let sections_b = vec![2, 1];
+    let sections_d = vec![1, 1];
+    let ext_a = vec![2, 2, 2];
+    let ext_b = vec![2, 2, 3];
+    let ext_d = vec![2, 3];
+    let a = packed_desc::<f64>(sections_a.clone(), ext_a.clone(), &a_coords);
+    let b = packed_desc::<f64>(sections_b.clone(), ext_b.clone(), &b_coords);
+    let d = packed_desc::<f64>(sections_d.clone(), ext_d.clone(), &d_coords);
+    let plan = BlockSparsePlan::<f64>::prepare(&a, &[0, 1], &b, &[1, 2], &d, &[0, 2]).unwrap();
+    let s = plan.structure();
+    assert_eq!(s.waves, 1);
+    assert_eq!(s.jobs_per_wave, vec![1]);
+    assert!(matches!(
+        s.lowerings[0],
+        BlockSparseLowering::Merged {
+            tiles: 2,
+            contracted: 4
+        }
+    ));
+    check_case::<f64>(&a, &[0, 1], &b, &[1, 2], &d, &[0, 2], 2, 1, 5);
+
+    // Ragged contracted sections [3, 2] keep ordered waves.
+    let ext_a = vec![2, 3, 2];
+    let ext_b = vec![3, 2, 3];
+    let a = packed_desc::<f64>(sections_a.clone(), ext_a, &a_coords);
+    let b = packed_desc::<f64>(sections_b.clone(), ext_b, &b_coords);
+    let d = packed_desc::<f64>(sections_d.clone(), ext_d, &d_coords);
+    let plan = BlockSparsePlan::<f64>::prepare(&a, &[0, 1], &b, &[1, 2], &d, &[0, 2]).unwrap();
+    let s = plan.structure();
+    assert_eq!(s.waves, 2);
+    assert_eq!(s.jobs_per_wave, vec![1, 1]);
+    assert_eq!(s.lowerings[0], BlockSparseLowering::Waves { pairs: 2 });
+    check_case::<f64>(&a, &[0, 1], &b, &[1, 2], &d, &[0, 2], 2, 1, 5);
+}
+
+#[test]
+fn interleaved_staged_output_and_zero_extent_section() {
+    // D blocks stored as interleaved row windows of a shared sector buffer.
+    let d_sections = vec![2, 2];
+    let d_extents = vec![2, 1, 2, 2];
+    let d = BlockSparseDesc::new(
+        ScalarKind::F64,
+        d_sections,
+        d_extents,
+        vec![0, 0, 1, 1],
+        vec![0, 2],
+        Some(vec![1, 4, 1, 4]),
+    )
+    .unwrap();
+    // A/B match D's free modes; B only has label2 coordinate 0, so D's (1, 1)
+    // block is unreachable and gets beta * C.
+    let a2 = packed_desc::<f64>(vec![2, 1], vec![2, 1, 1], &[vec![0, 0], vec![1, 0]]);
+    let b2 = packed_desc::<f64>(vec![1, 2], vec![1, 2, 2], &[vec![0, 0]]);
+    // D block 0 is reached; block 1 is unreachable and gets beta*C.
+    let plan = BlockSparsePlan::<f64>::prepare(&a2, &[0, 1], &b2, &[1, 2], &d, &[0, 2]).unwrap();
+    assert!(plan.scratch_len() > 0, "interleaved D must be staged");
+    check_case::<f64>(&a2, &[0, 1], &b2, &[1, 2], &d, &[0, 2], 2, 3, 6);
+
+    // Zero-extent section used by an empty block in A.
+    let sections = vec![2, 2];
+    let ext_a = vec![2, 0, 1, 2];
+    let ext_b = vec![1, 2, 1, 2];
+    let ext_d = vec![2, 0, 1, 2];
+    let a = packed_desc::<f64>(sections.clone(), ext_a, &[vec![0, 0], vec![1, 1]]);
+    let b = packed_desc::<f64>(sections.clone(), ext_b, &[vec![0, 0], vec![1, 1]]);
+    let d = packed_desc::<f64>(sections.clone(), ext_d, &[vec![0, 0]]);
+    check_case::<f64>(&a, &[0, 1], &b, &[1, 2], &d, &[0, 2], 1, 2, 7);
+}
+
+#[test]
+fn pruned_pattern_missing_block_and_alpha_zero() {
+    let sections = vec![2, 2];
+    let extents = vec![1, 1, 1, 1];
+    let a_coords = vec![vec![0, 0], vec![1, 1]];
+    let b_coords = vec![vec![0, 0], vec![1, 1]];
+    // D contains only (0,0); the (1,1) contribution is dropped.
+    let d_coords = vec![vec![0, 0]];
+    let a = packed_desc::<f64>(sections.clone(), extents.clone(), &a_coords);
+    let b = packed_desc::<f64>(sections.clone(), extents.clone(), &b_coords);
+    let d = packed_desc::<f64>(sections.clone(), extents.clone(), &d_coords);
+    check_case::<f64>(&a, &[0, 1], &b, &[1, 2], &d, &[0, 2], 2, 1, 8);
+    check_case::<f64>(&a, &[0, 1], &b, &[1, 2], &d, &[0, 2], 0, 2, 8);
+
+    // Missing input block: drop A's (1,1) block entirely.
+    let a_missing = packed_desc::<f64>(sections.clone(), extents.clone(), &[vec![0, 0]]);
+    let d_both = packed_desc::<f64>(sections.clone(), extents.clone(), &[vec![0, 0], vec![1, 1]]);
+    check_case::<f64>(&a_missing, &[0, 1], &b, &[1, 2], &d_both, &[0, 2], 1, 1, 9);
+}
+
+#[test]
+fn bitwise_equal_across_widths_and_plan_reuse() {
+    // Non-integer data, reused plan on fresh buffers and scalars, width 1 vs 2.
+    let sections = vec![2, 2];
+    let extents = vec![8, 8, 8, 8];
+    let a_coords = vec![vec![0, 0], vec![0, 1], vec![1, 0], vec![1, 1]];
+    let b_coords = vec![vec![0, 0], vec![0, 1], vec![1, 0], vec![1, 1]];
+    let d_coords = vec![vec![0, 0], vec![0, 1], vec![1, 0], vec![1, 1]];
+    let a = packed_desc::<f64>(sections.clone(), extents.clone(), &a_coords);
+    let b = packed_desc::<f64>(sections.clone(), extents.clone(), &b_coords);
+    let d = packed_desc::<f64>(sections.clone(), extents.clone(), &d_coords);
+    let plan = BlockSparsePlan::<f64>::prepare(&a, &[0, 1], &b, &[1, 2], &d, &[0, 2]).unwrap();
+    let make = |scale: f64, n: usize, seed: usize| -> Vec<f64> {
+        (0..n)
+            .map(|i| {
+                let x = ((i + seed) % 13) as f64 * 0.13 + 0.037;
+                (x * scale).sin() / 3.0
+            })
+            .collect()
+    };
+    let adata = make(1.0, a.required_len(), 1);
+    let bdata = make(1.3, b.required_len(), 2);
+    let cdata = make(0.7, d.required_len(), 3);
+
+    let mut serial_out = cdata.clone();
+    let mut scratch = vec![0.0; plan.scratch_len()];
+    {
+        let mut exec = Exec::serial();
+        plan.bind(exec.reborrow(), BlockSparseStorage::Caller(&mut scratch))
+            .unwrap()
+            .execute(1.25, &adata, &bdata, 0.5, &mut serial_out)
+            .unwrap();
+    }
+
+    let thread_pool = threadteam::Pool::builder().threads(2).build().unwrap();
+    let pool = cpueinsum::Pool::borrow(&thread_pool);
+    let mut parallel_exec = Exec::new(&pool, 2).unwrap();
+    let mut parallel_out = cdata.clone();
+    {
+        let mut run = plan
+            .bind(
+                parallel_exec.reborrow(),
+                BlockSparseStorage::Caller(&mut scratch),
+            )
+            .unwrap();
+        // Warm replay with different scalars/buffers on the same scratch.
+        run.execute(1.25, &adata, &bdata, 0.5, &mut parallel_out)
+            .unwrap();
+        let mut again = cdata.clone();
+        run.execute(2.0, &adata, &bdata, 1.0, &mut again).unwrap();
+        let bits: Vec<u64> = again.iter().map(|x| x.to_bits()).collect();
+        let mut serial_again = cdata.clone();
+        let mut serial_exec = Exec::serial();
+        plan.bind(
+            serial_exec.reborrow(),
+            BlockSparseStorage::Caller(&mut scratch),
+        )
+        .unwrap()
+        .execute(2.0, &adata, &bdata, 1.0, &mut serial_again)
+        .unwrap();
+        assert_eq!(
+            bits,
+            serial_again.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+        );
+    }
+    assert_eq!(
+        serial_out.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+        parallel_out.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn short_buffers_and_scratch_are_rejected_before_writes() {
+    let sections = vec![1, 1];
+    let extents = vec![2, 2];
+    let a = packed_desc::<f64>(sections.clone(), extents.clone(), &[vec![0, 0]]);
+    let b = packed_desc::<f64>(sections.clone(), extents.clone(), &[vec![0, 0]]);
+    // Non-packed D strides make the destination staged, so scratch is nonempty.
+    let d = BlockSparseDesc::new(
+        ScalarKind::F64,
+        sections,
+        extents,
+        vec![0, 0],
+        vec![0],
+        Some(vec![1, 4]),
+    )
+    .unwrap();
+    let plan = BlockSparsePlan::<f64>::prepare(&a, &[0, 1], &b, &[1, 2], &d, &[0, 2]).unwrap();
+    assert!(plan.scratch_len() > 0);
+    let mut scratch = vec![0.0; plan.scratch_len()];
+    let mut exec = Exec::serial();
+    assert!(plan
+        .bind(
+            exec.reborrow(),
+            BlockSparseStorage::Caller(&mut scratch[..0])
+        )
+        .is_err());
+    let mut run = plan
+        .bind(exec.reborrow(), BlockSparseStorage::Caller(&mut scratch))
+        .unwrap();
+    let mut out = [f64::NAN; 4];
+    assert!(run
+        .execute(1.0, &[1.0; 3], &[1.0; 4], 0.0, &mut out)
+        .is_err());
+    assert!(out.iter().all(|x| x.is_nan()));
+    let mut d_short = [f64::NAN; 3];
+    assert!(run
+        .execute(1.0, &[1.0; 4], &[1.0; 4], 0.0, &mut d_short)
+        .is_err());
+}
+
+#[test]
+fn duplicate_offsets_with_gap_preserve_padding() {
+    // Two D blocks with a gap between their packed spans; sentinel in the gap
+    // must survive.
+    let sections = vec![2, 1];
+    let extents = vec![2, 2, 1];
+    let a = packed_desc::<f64>(vec![2, 1], vec![2, 2, 1], &[vec![0, 0], vec![1, 0]]);
+    let b = packed_desc::<f64>(vec![1, 1], vec![1, 1], &[vec![0, 0]]);
+    let d =
+        packed_desc_with_offsets::<f64>(sections, extents, &[vec![0, 0], vec![1, 0]], vec![0, 6]);
+    let plan = BlockSparsePlan::<f64>::prepare(&a, &[0, 1], &b, &[1, 2], &d, &[0, 2]).unwrap();
+    let mut scratch = vec![0.0; plan.scratch_len()];
+    let mut exec = Exec::serial();
+    let mut run = plan
+        .bind(exec.reborrow(), BlockSparseStorage::Caller(&mut scratch))
+        .unwrap();
+    let adata: Vec<f64> = (0..a.required_len()).map(|i| i as f64).collect();
+    let bdata: Vec<f64> = (0..b.required_len()).map(|i| i as f64 + 1.0).collect();
+    let mut dbuf = vec![123.0; d.required_len()];
+    run.execute(1.0, &adata, &bdata, 0.0, &mut dbuf).unwrap();
+    assert_eq!(dbuf[4], 123.0);
+    assert_eq!(dbuf[5], 123.0);
+    assert_eq!(dbuf.len(), d.required_len());
+}
+
+#[test]
+fn shared_free_batch_mode_matches_dense() {
+    // A(x, k) B(k, x) -> D(x): x is shared by A, B and D (a batch label),
+    // while k is contracted.
+    let sections = vec![2, 2];
+    let ext_a = vec![2, 2, 2, 2];
+    let ext_b = vec![2, 2, 2, 2];
+    let ext_d = vec![2, 2];
+    let a_coords = vec![vec![0, 0], vec![1, 1]];
+    let b_coords = vec![vec![0, 0], vec![1, 1]];
+    let d_coords = vec![vec![0], vec![1]];
+    let a = packed_desc::<f64>(sections.clone(), ext_a, &a_coords);
+    let b = packed_desc::<f64>(sections.clone(), ext_b, &b_coords);
+    let d = packed_desc::<f64>(vec![2], ext_d, &d_coords);
+    check_case::<f64>(&a, &[0, 1], &b, &[1, 0], &d, &[0], 2, 1, 11);
+}
+
+#[test]
+fn descriptor_error_tests_surface_through_prepare() {
+    use cpueinsum::block_sparse::BlockSparseError;
+    let ok = packed_desc::<f64>(vec![1, 1], vec![2, 2], &[vec![0, 0]]);
+    // Duplicate block.
+    let dup = BlockSparseDesc::new(
+        ScalarKind::F64,
+        vec![1, 1],
+        vec![2, 2],
+        vec![0, 0, 0, 0],
+        vec![0, 4],
+        None,
+    );
+    assert!(matches!(dup, Err(BlockSparseError::DuplicateBlock { .. })));
+    // Out-of-range coordinate.
+    let range = BlockSparseDesc::new(
+        ScalarKind::F64,
+        vec![1, 1],
+        vec![2, 2],
+        vec![1, 0],
+        vec![0],
+        None,
+    );
+    assert!(matches!(
+        range,
+        Err(BlockSparseError::CoordOutOfRange { .. })
+    ));
+    // Overlapping block footprints.
+    let overlap = BlockSparseDesc::new(
+        ScalarKind::F64,
+        vec![2, 1],
+        vec![2, 2, 2],
+        vec![0, 0, 1, 0],
+        vec![0, 1],
+        None,
+    );
+    assert!(matches!(overlap, Err(BlockSparseError::Overlap { .. })));
+    // Segmentation mismatch on a shared mode.
+    let d = packed_desc::<f64>(vec![1, 1], vec![3, 2], &[vec![0, 0]]);
+    let b = packed_desc::<f64>(vec![1, 1], vec![2, 2], &[vec![0, 0]]);
+    let plan = BlockSparsePlan::<f64>::prepare(&ok, &[0, 1], &b, &[1, 2], &d, &[0, 2]);
+    assert!(plan.is_err());
+}

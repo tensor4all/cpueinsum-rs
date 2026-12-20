@@ -12,6 +12,8 @@ documentation = "https://docs.rs/cpueinsum"
 
 [dependencies]
 num-complex = { workspace = true }
+bytemuck = { workspace = true }
+threadteam = { workspace = true }
 strided-view = { workspace = true }
 thiserror = { workspace = true }
 tcontract = { workspace = true }
