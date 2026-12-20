@@ -64,6 +64,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 mod backend;
 mod batch;
 mod binary;
+pub mod block_sparse;
 mod error;
 mod grouped;
 mod layout;
