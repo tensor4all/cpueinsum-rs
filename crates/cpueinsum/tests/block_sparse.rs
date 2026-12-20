@@ -353,9 +353,13 @@ fn random_pattern_all_dtypes_and_beta_zero_nan() {
             check_case::<$t>(&a, &[0, 1], &b, &[1, 2], &d, &[0, 2], 2, -3, 4);
         }};
     }
+    #[cfg(feature = "dtype-f32")]
     all!(f32);
+    #[cfg(feature = "dtype-f64")]
     all!(f64);
+    #[cfg(feature = "dtype-c32")]
     all!(Complex32);
+    #[cfg(feature = "dtype-c64")]
     all!(Complex64);
 
     // beta = 0 must not read old C (NaN sentinel).
