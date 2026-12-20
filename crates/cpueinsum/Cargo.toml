@@ -21,6 +21,7 @@ tcontract = { workspace = true }
 # directly and the manifest itself requires the dtype-gated 0.18 kernels (#108).
 tcontract-kernel = { workspace = true }
 tcontract-exec = { workspace = true }
+t4a-cost = { workspace = true }
 t4a-desc = { workspace = true }
 
 [features]
