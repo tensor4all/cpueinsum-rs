@@ -10,21 +10,45 @@ release commits and their tags (`git tag -l 'cpueinsum-v*'`).
 
 ## [Unreleased]
 
+## [0.21.0] - 2026-12-20
+
+Released together: `cpueinsum` 0.21.0 and `cpueinsum-blas` 0.21.0, on the
+tcontract 0.23.0 / tcontract-exec 0.18.0 train (`threadteam` 0.7.4, `colmat`
+0.37.0, `strided` 0.19.0).
+
+### Added
+
+- Grouped GEMM execution controls and prepare-time summary (`GroupedExecution`,
+  `GroupedSummary`): force `Fused` or `PerJob` placement while `Auto` stays on
+  the legacy route, with forced-route documentation, refusal tests, and bitwise
+  route agreement tests (#118, #119).
+- Structural block-sparse binary contraction preparation in
+  `cpueinsum::block_sparse` (`BlockSparsePlan`, `contracted_pattern`,
+  `BlockSparseContractError`, and `Error::BlockSparseDesc` /
+  `Error::BlockSparseContract`) backed by `t4a-desc` 0.1.1 (#122).
+
 ### Changed — dependencies: the threadteam 0.7 / colmat 0.37 / strided 0.19 train
 
+- `cpueinsum` and `cpueinsum-blas` bump `0.20.0` -> `0.21.0`, and the
+  `[workspace.dependencies]` `cpueinsum` entry updates to `0.21.0`.
 - `tcontract` moves `0.22.0` -> `0.23.0`, `tcontract-exec` moves `0.17.0` ->
   `0.18.0`, and `tcontract-kernel` moves `0.18.0` -> `0.18.1`; `t4a-desc` moves
   `0.1.0` -> `0.1.1`. That train requires `threadteam` `^0.7`, `colmat` `^0.37.0`
   and `strided-*` `^0.19.0` (tensor4all/tcontract-rs#271), so the workspace moves
   `threadteam` `0.6.0` -> `0.7.4` and `strided-basic` / `strided-view` `0.18.0` ->
   `0.19.0`, and the lock resolves one `threadteam` 0.7.4, one `colmat` 0.37.0 and
-  one strided 0.19 train.
+  one strided 0.19 train (#123).
 - The private `tcontract-capi` git dependency moves to the `v0.23.0` tag (rev
   `c773b3c0640d`), and the `[patch."https://github.com/tensor4all/tcontract-rs.git"]`
   block follows to `tcontract` 0.23.0 / `tcontract-exec` 0.18.0 /
   `tcontract-kernel` 0.18.1.
 - The two grouped-GEMM benches swap the removed `PoolBuilder::pin_participants(false)`
   for threadteam 0.7's equivalent `PoolBuilder::proc_bind(&[ProcBind::Unpinned])`.
+
+### Fixed
+
+- Set a 10s `acquire_timeout` on the `cpueinsum-replay` test `threadteam` pool
+  (#117).
 
 ## [0.20.0] - 2026-12-12
 
