@@ -52,5 +52,9 @@ harness = false
 name = "issue78_strided_runs"
 harness = false
 
+[[bench]]
+name = "issue81_block_sparse"
+harness = false
+
 [lints]
 workspace = true

@@ -1,4 +1,52 @@
-//! Structural preparation for binary block-sparse contractions.
+//! Block-sparse binary contraction following NVIDIA cuTENSOR's block-sparse model.
+//!
+//! Each operand is a [`BlockSparseDesc`](t4a_desc::block_sparse::BlockSparseDesc):
+//! a section table per mode, a caller-ordered list of nonzero block coordinates,
+//! and per-block element offsets into one base buffer with optional strides.
+//! Sections are plain extents; no sector or fusion-rule type crosses this API.
+//!
+//! [`BlockSparsePlan::prepare`] validates the mode labels and shared section
+//! extents, enumerates matching `(A block, B block)` pairs with a hash join on
+//! the contracted modes, and lowers each destination block either to one
+//! merged-K GEMM or to ordered accumulation waves on the existing grouped-GEMM
+//! route. The plan holds structure only. [`BlockSparsePlan::bind`] mints a
+//! [`BlockSparseRun`] carrying the [`Exec`] and scratch storage, and
+//! [`BlockSparseRun::execute`] evaluates the contraction
+//!
+//! ```text
+//! D <- alpha * sum(A * B) + beta * C
+//! ```
+//!
+//! in place over D's described block pattern (`C` and `D` are the same
+//! descriptor and buffer, as in cuTENSOR). Contributions outside D's pattern
+//! are dropped; a D block with no matched pair receives `beta * C` (a strong
+//! zero when `beta = 0`, never reading old `C`). Each D block accumulates its
+//! pairs in a fixed order (ascending A index, then B index), so a plan is
+//! bitwise reproducible across thread counts. [`contracted_pattern`] separately
+//! returns the deduplicated union of matched output coordinates in
+//! lexicographic order.
+//!
+//! # Mapping to cuTENSOR
+//!
+//! The descriptor field table lives in `t4a_desc::block_sparse`. The call-level
+//! mapping follows the cuTENSOR 2.7.0 block-sparse data model. As noted there,
+//! the C header spellings are provisional (cuTENSOR's block-sparse API is beta
+//! and `cutensor.h` was not available locally), and this module mirrors the
+//! data model rather than the exact C symbols.
+//!
+//! | Here | cuTENSOR 2.7.0 data model (provisional C spellings) |
+//! | --- | --- |
+//! | [`BlockSparseDesc`](t4a_desc::block_sparse::BlockSparseDesc) | `cutensorCreateBlockSparseTensorDescriptor` |
+//! | `modes_a`, `modes_b`, `modes_d` labels | `modeA[]`, `modeB[]`, `modeC[]`, `modeD[]` (`descC` and `descD` are identical) |
+//! | [`BlockSparsePlan::prepare`] | `cutensorCreateBlockSparseContraction` plus its structure-only plan |
+//! | [`BlockSparsePlan::bind`] + [`BlockSparseRun::execute`] | `cutensorBlockSparseContract(plan, alpha, beta, ...)`, per call scalars |
+//! | `D` overwritten in place over `C` | single `C`/`D` descriptor and buffer |
+//! | [`BlockSparseStorage`] | CPU lowering detail, no cuTENSOR counterpart |
+//! | [`BlockSparseStructure`] | CPU diagnostic report, no cuTENSOR counterpart |
+//! | [`contracted_pattern`] | convenience helper, no cuTENSOR counterpart |
+//!
+//! Only identity operand ops are implemented, matching cuTENSOR's block-sparse
+//! contraction; conjugation is deferred.
 
 use std::collections::{BTreeSet, HashMap};
 use std::marker::PhantomData;

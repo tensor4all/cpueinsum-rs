@@ -10,12 +10,16 @@ trait TestScalar:
     Scalar + core::ops::Mul<Output = Self> + core::ops::Add<Output = Self> + core::ops::AddAssign
 {
     fn from_i64(n: i64) -> Self;
+    fn make_parts(real: f64, imag: f64) -> Self;
+    fn bit_words(self) -> Vec<u64>;
 }
 
 macro_rules! impl_real {
     ($($t:ty),*) => {$(
         impl TestScalar for $t {
             fn from_i64(n: i64) -> Self { n as $t }
+            fn make_parts(real: f64, _imag: f64) -> Self { real as $t }
+            fn bit_words(self) -> Vec<u64> { vec![self.to_bits() as u64] }
         }
     )*};
 }
@@ -23,6 +27,10 @@ macro_rules! impl_complex {
     ($($t:ty),*) => {$(
         impl TestScalar for $t {
             fn from_i64(n: i64) -> Self { Self::new(n as _, 0.0) }
+            fn make_parts(real: f64, imag: f64) -> Self { Self::new(real as _, imag as _) }
+            fn bit_words(self) -> Vec<u64> {
+                vec![self.re.to_bits() as u64, self.im.to_bits() as u64]
+            }
         }
     )*};
 }
@@ -580,6 +588,118 @@ fn bitwise_equal_across_widths_and_plan_reuse() {
         serial_out.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
         parallel_out.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
     );
+}
+
+fn bitwise_case<T: TestScalar>(
+    a: &BlockSparseDesc,
+    modes_a: &[i32],
+    b: &BlockSparseDesc,
+    modes_b: &[i32],
+    d: &BlockSparseDesc,
+    modes_d: &[i32],
+) {
+    let make = |n: usize, seed: usize| -> Vec<T> {
+        (0..n)
+            .map(|i| {
+                let x = ((i * 3 + seed) % 17) as f64 * 0.11 - 0.7;
+                let y = ((i * 5 + seed) % 13) as f64 * 0.09 - 0.5;
+                T::make_parts((x.sin() + x) / 3.0, (y.cos() + y) / 4.0)
+            })
+            .collect()
+    };
+    let adata = make(a.required_len(), 1);
+    let bdata = make(b.required_len(), 2);
+    let cdata = make(d.required_len(), 3);
+    let plan = BlockSparsePlan::<T>::prepare(a, modes_a, b, modes_b, d, modes_d).unwrap();
+    let mut scratch = vec![T::default(); plan.scratch_len()];
+
+    let mut serial_out = cdata.clone();
+    {
+        let mut exec = Exec::serial();
+        plan.bind(exec.reborrow(), BlockSparseStorage::Caller(&mut scratch))
+            .unwrap()
+            .execute(
+                T::from_i64(1),
+                &adata,
+                &bdata,
+                T::from_i64(2),
+                &mut serial_out,
+            )
+            .unwrap();
+    }
+
+    let thread_pool = threadteam::Pool::builder().threads(2).build().unwrap();
+    let pool = cpueinsum::Pool::borrow(&thread_pool);
+    let mut parallel_exec = Exec::new(&pool, 2).unwrap();
+    let mut parallel_out = cdata.clone();
+    plan.bind(
+        parallel_exec.reborrow(),
+        BlockSparseStorage::Caller(&mut scratch),
+    )
+    .unwrap()
+    .execute(
+        T::from_i64(1),
+        &adata,
+        &bdata,
+        T::from_i64(2),
+        &mut parallel_out,
+    )
+    .unwrap();
+
+    let serial_bits: Vec<u64> = serial_out.iter().flat_map(|x| x.bit_words()).collect();
+    let parallel_bits: Vec<u64> = parallel_out.iter().flat_map(|x| x.bit_words()).collect();
+    assert_eq!(serial_bits, parallel_bits);
+}
+
+#[test]
+fn bitwise_equal_across_widths_all_dtypes_and_lowerings() {
+    macro_rules! run {
+        ($t:ty) => {{
+            let sections = vec![2, 2];
+            let coords = vec![vec![0, 0], vec![0, 1], vec![1, 0], vec![1, 1]];
+
+            // Equal positive contracted extents: merged-K lowering.
+            let a = packed_desc::<$t>(sections.clone(), vec![3, 4, 2, 2], &coords);
+            let b = packed_desc::<$t>(sections.clone(), vec![2, 2, 5, 6], &coords);
+            let d = packed_desc::<$t>(sections.clone(), vec![3, 4, 5, 6], &coords);
+            assert_eq!(
+                BlockSparsePlan::<$t>::prepare(&a, &[0, 1], &b, &[1, 2], &d, &[0, 2])
+                    .unwrap()
+                    .structure()
+                    .waves,
+                1
+            );
+            bitwise_case::<$t>(&a, &[0, 1], &b, &[1, 2], &d, &[0, 2]);
+
+            // Ragged contracted extents: ordered-wave lowering.
+            let a = packed_desc::<$t>(sections.clone(), vec![3, 4, 2, 3], &coords);
+            let b = packed_desc::<$t>(sections.clone(), vec![2, 3, 5, 6], &coords);
+            let d = packed_desc::<$t>(sections.clone(), vec![3, 4, 5, 6], &coords);
+            assert_eq!(
+                BlockSparsePlan::<$t>::prepare(&a, &[0, 1], &b, &[1, 2], &d, &[0, 2])
+                    .unwrap()
+                    .structure()
+                    .waves,
+                2
+            );
+            bitwise_case::<$t>(&a, &[0, 1], &b, &[1, 2], &d, &[0, 2]);
+
+            // Permuted A mode order [1, 0]: A is packed into scratch.
+            let a_perm = packed_desc::<$t>(sections.clone(), vec![2, 3, 3, 4], &coords);
+            let plan =
+                BlockSparsePlan::<$t>::prepare(&a_perm, &[1, 0], &b, &[1, 2], &d, &[0, 2]).unwrap();
+            assert!(plan.structure().packed_bytes > 0);
+            bitwise_case::<$t>(&a_perm, &[1, 0], &b, &[1, 2], &d, &[0, 2]);
+        }};
+    }
+    #[cfg(feature = "dtype-f32")]
+    run!(f32);
+    #[cfg(feature = "dtype-f64")]
+    run!(f64);
+    #[cfg(feature = "dtype-c32")]
+    run!(Complex32);
+    #[cfg(feature = "dtype-c64")]
+    run!(Complex64);
 }
 
 #[test]
