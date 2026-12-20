@@ -12,6 +12,8 @@ documentation = "https://docs.rs/cpueinsum"
 
 [dependencies]
 num-complex = { workspace = true }
+bytemuck = { workspace = true }
+threadteam = { workspace = true }
 strided-view = { workspace = true }
 thiserror = { workspace = true }
 tcontract = { workspace = true }
@@ -48,6 +50,10 @@ harness = false
 
 [[bench]]
 name = "issue78_strided_runs"
+harness = false
+
+[[bench]]
+name = "issue81_block_sparse"
 harness = false
 
 [lints]

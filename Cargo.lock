@@ -177,6 +177,7 @@ dependencies = [
 name = "cpueinsum"
 version = "0.21.0"
 dependencies = [
+ "bytemuck",
  "num-complex",
  "rand",
  "rand_chacha",
