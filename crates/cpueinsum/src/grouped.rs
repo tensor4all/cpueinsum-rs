@@ -413,9 +413,12 @@ impl GroupedOptions {
     /// Execute each batched strided run as one child (cpueinsum-rs#78).
     ///
     /// A *strided run* is a maximal contiguous sequence of jobs, in the
-    /// caller's order, with the same `(rows, contracted, cols)` whose `lhs`,
-    /// `rhs` and `out` offsets each advance by one constant stride, with the
-    /// output stride at least `rows * cols`. The partition is
+    /// caller's order, with the same full [`t4a_desc::gemm::GemmShape`] —
+    /// `(rows, contracted, cols)` and leading dimensions `(lda, ldb, ldc)`
+    /// (which reduce to `(rows, contracted, cols)` for compact
+    /// [`GroupedGemmJob`] batches) — whose `lhs`, `rhs` and `out` offsets each
+    /// advance by one constant stride, with a non-overlapping positive output
+    /// stride (at least `rows * cols` for compact jobs). The partition is
     /// [`GemmBatch::runs`] of the tensor4all/tcontract-rs#209 descriptor:
     /// runs are taken greedily from the left, so a job that could end one run
     /// or start the next belongs to the earlier one. A run is *batched* when it
@@ -596,19 +599,21 @@ struct ChildGeometry {
 /// A key is handed to the `child` closure of
 /// [`GroupedPlan::from_prepared_with`], once per distinct geometry. It carries
 /// the dtype, the `(rows, contracted, cols)` geometry, the column-major leading
-/// dimensions `(lda, ldb, ldc)`, the three operations, and the effective child
-/// [`PlanConfig`] (the caller's config with `fresh_output` cleared, because the
-/// same child serves initialized and fresh output). Equal keys always describe
-/// the same problem under the same config, so a caller can key a cache by it
-/// across grouped plans. The converse is not promised: two keys whose ops
-/// tcontract lowers alike (for example a conjugation on a real dtype) differ,
-/// which costs a cache miss, never a wrong child.
+/// dimensions `(lda, ldb, ldc)`, the BLAS transposition ops ([`GemmOps`]), the
+/// three operations, and the effective child [`PlanConfig`] (the caller's
+/// config with `fresh_output` cleared, because the same child serves
+/// initialized and fresh output). Equal keys always describe the same problem
+/// under the same config, so a caller can key a cache by it across grouped
+/// plans. The converse is not promised: two keys whose ops tcontract lowers
+/// alike (for example a conjugation on a real dtype) differ, which costs a
+/// cache miss, never a wrong child.
 ///
-/// The leading dimensions are those of today's compact jobs, `max(rows, 1)`,
-/// `max(contracted, 1)` and `max(rows, 1)`, so they follow from the shape for
-/// now. They are in the key in anticipation of jobs that carry their own
-/// leading dimensions (the tensor4all/tcontract-rs#209 descriptor), which is
-/// not implemented here.
+/// For compact [`GroupedGemmJob`] batches, the leading dimensions follow from
+/// the shape as `max(rows, 1)`, `max(contracted, 1)` and `max(rows, 1)`, and
+/// [`Self::gemm_ops`] is `N`/`N`. Batches prepared from a [`GemmBatch`]
+/// descriptor (tensor4all/tcontract-rs#209) carry per-job leading dimensions
+/// `(lda, ldb, ldc)` and per-call BLAS ops (`N`/`T`/`C`), both of which enter
+/// [`Self::problem`] and the cache key.
 ///
 /// [`Hash`] covers every field except the config, which has no `Hash`; [`Eq`]
 /// compares the config too. A cache that mixes many configs therefore puts
@@ -818,12 +823,19 @@ impl PreparedGroupedJobs {
     }
 
     /// The batched strided runs, in original job order: each has at least two
-    /// jobs and executes as one child. Empty unless
-    /// [`GroupedOptions::with_strided_runs`] was set; jobs outside every listed
-    /// run take the per-job route.
+    /// jobs and executes as one child. Populated during preparation when
+    /// [`GroupedExecution::StridedRuns`] is forced via
+    /// [`GroupedOptions::with_execution`] or when
+    /// [`GroupedOptions::with_strided_runs`] is enabled under
+    /// [`GroupedExecution::Auto`]; empty otherwise on a freshly prepared value.
+    /// When [`GroupedPlan`] is built under [`GroupedExecution::Auto`] with a
+    /// fitted route-table row, it also populates these runs if it selects
+    /// [`GroupedExecution::StridedRuns`]. Jobs outside every listed run take
+    /// the per-job route.
     ///
     /// The partition is a function of the job list alone (and of the element
-    /// size, through the checked byte spans), computed once here; see
+    /// size, through the checked byte spans), computed once here (or deferred
+    /// to [`GroupedPlan`] construction under `Auto` with a fitted row); see
     /// [`GroupedOptions::with_strided_runs`] for the rule.
     ///
     /// # Examples
@@ -1039,9 +1051,12 @@ impl<T: Scalar> GroupedPlan<T> {
     }
 
     /// The batched strided runs this plan executes as one child each, in
-    /// original job order; empty unless enabled. See
-    /// [`PreparedGroupedJobs::strided_runs`].
-    /// See [`Self::new_with_options`] for a runnable example.
+    /// original job order; populated when [`GroupedExecution::StridedRuns`] is
+    /// selected (forced via [`GroupedOptions::with_execution`], opted into via
+    /// [`GroupedOptions::with_strided_runs`], or chosen by
+    /// [`GroupedExecution::Auto`] with a fitted route-table row), and empty
+    /// otherwise. See [`PreparedGroupedJobs::strided_runs`] and
+    /// [`Self::new_with_options`] for a runnable example.
     pub fn strided_runs(&self) -> &[GemmRun] {
         self.meta.strided_runs()
     }
@@ -1065,10 +1080,16 @@ impl<T: Scalar> GroupedPlan<T> {
 
     /// [`Self::prepare_jobs`] under `options`.
     ///
-    /// With [`GroupedOptions::with_strided_runs`], this also computes the
-    /// strided-run partition, the distinct batched-run children and the
-    /// execution items, once; see [`PreparedGroupedJobs::strided_runs`]. With
-    /// the default options it is exactly [`Self::prepare_jobs`].
+    /// When [`GroupedExecution::StridedRuns`] is forced via
+    /// [`GroupedOptions::with_execution`], or when
+    /// [`GroupedOptions::with_strided_runs`] is set under
+    /// [`GroupedExecution::Auto`], this also computes the strided-run
+    /// partition, the distinct batched-run children and the execution items,
+    /// once (under [`GroupedExecution::Auto`] with a fitted route-table row,
+    /// [`GroupedPlan`] may also populate them at plan construction if it
+    /// selects [`GroupedExecution::StridedRuns`]); see
+    /// [`PreparedGroupedJobs::strided_runs`]. With the default options it is
+    /// exactly [`Self::prepare_jobs`].
     ///
     /// # Errors
     ///
@@ -1554,12 +1575,13 @@ impl<T: Scalar> GroupedPlan<T> {
     ///
     /// `child` is called exactly once per distinct geometry, in child-index
     /// order, before any execution. Child-index order is deterministic: the
-    /// distinct `(rows, contracted, cols)` geometries in ascending lexicographic
-    /// order, which does not depend on the order of the jobs. Every job with a
-    /// geometry shares that geometry's child; ties among them are broken by the
-    /// lowest original job id, which is the id an error names. The same job set
-    /// therefore produces the same sequence of keys and the same job-to-child
-    /// assignment however its jobs are ordered.
+    /// distinct `(rows, contracted, cols, lda, ldb, ldc)` geometries in
+    /// ascending lexicographic order (which reduces to `(rows, contracted, cols)`
+    /// for compact [`GroupedGemmJob`] batches), independent of the order of the
+    /// jobs. Every job with the same full geometry shares that geometry's child;
+    /// ties among them are broken by the lowest original job id, which is the id
+    /// an error names. The same job set therefore produces the same sequence of
+    /// keys and the same job-to-child assignment however its jobs are ordered.
     ///
     /// Supplied plans are not trusted: each one must report from
     /// [`Plan::problem`] exactly the problem [`ChildKey::problem`] describes and
