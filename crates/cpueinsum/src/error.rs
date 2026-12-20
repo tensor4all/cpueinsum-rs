@@ -13,6 +13,12 @@ pub enum Error {
     /// Invalid grouped descriptors, buffer ranges or overlapping destinations.
     #[error(transparent)]
     Grouped(#[from] crate::GroupedError),
+    /// Invalid block-sparse descriptor.
+    #[error(transparent)]
+    BlockSparseDesc(#[from] crate::block_sparse::BlockSparseError),
+    /// Incompatible block-sparse contraction operands.
+    #[error(transparent)]
+    BlockSparseContract(#[from] crate::block_sparse::BlockSparseContractError),
     /// A binary contraction was rejected or failed in tcontract.
     #[error("contraction step {step}: {source}")]
     Contract {

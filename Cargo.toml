@@ -31,7 +31,7 @@ tcontract-kernel = { version = "0.18.0", default-features = false }
 tcontract-exec = "0.17.0"
 # The grouped-GEMM job descriptor (tensor4all/tcontract-rs#209): `GroupedPlan` takes
 # its strided-run partition from `GemmBatch::runs` (#78).
-t4a-desc = "0.1.0"
+t4a-desc = "0.1.1"
 # `publish = false`, so not on the registry: a git dependency on the commit tagged
 # v0.22.0 (the tcontract 0.22.0 release). The patch block below points that
 # repository's own crates at the registry releases, so each crate exists once in the

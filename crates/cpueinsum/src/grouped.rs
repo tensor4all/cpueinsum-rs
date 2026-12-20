@@ -2663,7 +2663,7 @@ fn run_item_uninit<'d, T: Scalar>(
         })
 }
 
-fn scalar_kind(dtype: DType) -> ScalarKind {
+pub(crate) fn scalar_kind(dtype: DType) -> ScalarKind {
     match dtype {
         DType::F32 => ScalarKind::F32,
         DType::F64 => ScalarKind::F64,

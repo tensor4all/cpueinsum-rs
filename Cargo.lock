@@ -1247,9 +1247,9 @@ checksum = "23ab959ae1e239250950f298b1b3634f799f37d64ea9956111b7d78e3d5146f0"
 
 [[package]]
 name = "t4a-desc"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3faf22374528788c47e04804c102613a8f106758d54f410b3585bba065059cea"
+checksum = "6ebbc87dfa6915bfa71ad0a0e5abf8eb2326a2f938a1e3e04e980576be1818af"
 
 [[package]]
 name = "t4a-gemm"
