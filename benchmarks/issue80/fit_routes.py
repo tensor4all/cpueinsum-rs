@@ -138,7 +138,11 @@ def select_route(
             best_ns = f_ns
             best_route = "fused"
 
-    if "strided_runs" in available_routes and strided_runs is not None and summary.run_coverage > 0.0:
+    # Strided-run eligibility follows whether replay timed the forced
+    # `strided_runs` row (`"strided_runs" in available_routes`), matching
+    # native preparation rather than capture `run_job_coverage` (which may be
+    # 0/null when capture `runs` is empty even though native jobs form a run).
+    if "strided_runs" in available_routes and strided_runs is not None:
         sr_ns = predict_ns(strided_runs, summary, width)
         if sr_ns * (1.0 + max(0.0, strided_runs.gain_margin)) < pj_ns and sr_ns < best_ns:
             best_route = "strided_runs"
@@ -318,6 +322,9 @@ def load_exports(paths: Sequence[Path]):
             works = tuple(sorted(works_map.values()))
         else:
             works = (int(meta["work"]),) if int(meta["jobs"]) == 1 else ()
+        # Capture-reported coverage (may be None/0.0 when capture `runs` is
+        # empty even if native preparation forms runs; eligibility comes from
+        # timed `strided_runs` replay rows, not this field).
         cov = meta.get("run_job_coverage")
         summaries[cid] = CallSummary(
             call_id=cid,

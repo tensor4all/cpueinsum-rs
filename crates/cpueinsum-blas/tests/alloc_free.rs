@@ -148,13 +148,10 @@ fn vendor_plan_construction_reuses_group_order_storage() {
         "order storage is inline, so a multi-axis group adds nothing"
     );
     for (count, native, vendor) in groups {
-        // One child plus a fixed set of descriptor and summary tables; a single
-        // job forms no strided run, and an empty group builds nothing.
-        let expected = match count {
-            0 => 0,
-            1 => 13,
-            _ => 14,
-        };
+        // One child plus a fixed set of descriptor and summary tables (summary
+        // run coverage is streamed without allocating a run vector); an empty
+        // group builds nothing.
+        let expected = if count == 0 { 0 } else { 13 };
         assert_eq!(
             native, expected,
             "one geometry: bounded metadata, summary tables and one child"

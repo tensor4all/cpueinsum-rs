@@ -1026,6 +1026,74 @@ fn gemm_batch_supports_trans_ops_leading_dims_and_all_routes() {
     );
 }
 
+#[cfg(all(feature = "dtype-f64", feature = "dtype-f32"))]
+#[test]
+fn two_stage_prepared_metadata_preserves_scalar_and_rejects_mismatch() {
+    let ops = GemmOps {
+        a: Trans::N,
+        b: Trans::N,
+    };
+    let f32_batch = GemmBatch::new(
+        ScalarKind::F32,
+        ops,
+        vec![GemmJob::compact(ops, [0, 0, 0], 2, 2, 2)],
+    )
+    .unwrap();
+    let prepared_batch = GroupedPlan::<f32>::prepare_batch(f32_batch).unwrap();
+    let cfg = PlanConfig::default();
+
+    // `from_prepared` must refuse F32 metadata when constructing an f64 plan,
+    // even on the default Auto/PerJob route.
+    assert_eq!(
+        grouped_err(GroupedPlan::<f64>::from_prepared(
+            prepared_batch.clone(),
+            [Op::Identity; 3],
+            &cfg,
+        )),
+        Some(GroupedError::ScalarMismatch {
+            expected: ScalarKind::F64,
+            actual: ScalarKind::F32,
+        })
+    );
+
+    // `from_prepared_with` must refuse before invoking the child closure.
+    let mut called = 0usize;
+    assert_eq!(
+        grouped_err(GroupedPlan::<f64>::from_prepared_with(
+            prepared_batch,
+            [Op::Identity; 3],
+            &cfg,
+            |key| {
+                called += 1;
+                key.build::<f64>().map(Arc::new)
+            },
+        )),
+        Some(GroupedError::ScalarMismatch {
+            expected: ScalarKind::F64,
+            actual: ScalarKind::F32,
+        })
+    );
+    assert_eq!(
+        called, 0,
+        "scalar mismatch must fail before building children"
+    );
+
+    // `prepare_jobs` also retains its scalar tag for two-stage construction.
+    let prepared_jobs =
+        GroupedPlan::<f32>::prepare_jobs(&[GroupedGemmJob::new(0, 0, 0, 2, 2, 2)]).unwrap();
+    assert_eq!(
+        grouped_err(GroupedPlan::<f64>::from_prepared(
+            prepared_jobs,
+            [Op::Identity; 3],
+            &cfg,
+        )),
+        Some(GroupedError::ScalarMismatch {
+            expected: ScalarKind::F64,
+            actual: ScalarKind::F32,
+        })
+    );
+}
+
 #[test]
 fn gemm_batch_caller_cache_keys_on_trans_and_leading_dims() {
     let ops = GemmOps {

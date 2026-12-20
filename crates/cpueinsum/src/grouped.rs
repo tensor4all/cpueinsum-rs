@@ -555,6 +555,7 @@ struct RunChild {
 #[derive(Clone, Debug)]
 pub struct PreparedGroupedJobs {
     options: GroupedOptions,
+    scalar: ScalarKind,
     gemm_ops: GemmOps,
     has_padded_output: bool,
     fused_batch: Option<GemmBatch>,
@@ -1194,10 +1195,25 @@ impl<T: Scalar> GroupedPlan<T> {
         }
         // Restore the output-sorted storage order the execution paths index by.
         prepared.sort_unstable_by_key(by_output);
-        let batch = compact_batch(jobs, scalar_kind(T::STORAGE));
-        let runs = batch
-            .as_ref()
-            .map_or_else(Vec::new, |batch| batched_runs(batch, &prepared));
+        let scalar = scalar_kind(T::STORAGE);
+        let batch = compact_batch(jobs, scalar);
+        let plan_runs_now = match options.execution {
+            GroupedExecution::StridedRuns => true,
+            GroupedExecution::Auto => options.strided_runs,
+            _ => false,
+        };
+        let (runs, batched_run_jobs): (Vec<GemmRun>, usize) = match &batch {
+            Some(batch) if plan_runs_now => {
+                let runs = batched_runs(batch, &prepared);
+                let covered = runs.iter().map(|run| run.len).sum();
+                (runs, covered)
+            }
+            Some(batch) => {
+                let covered = batched_runs_iter(batch, &prepared).map(|run| run.len).sum();
+                (Vec::new(), covered)
+            }
+            None => (Vec::new(), 0),
+        };
         job_distribution.sort_unstable();
         let summary = GroupedSummary {
             job_count: jobs.len(),
@@ -1211,7 +1227,7 @@ impl<T: Scalar> GroupedPlan<T> {
             run_coverage: if jobs.is_empty() {
                 0.0
             } else {
-                runs.iter().map(|run| run.len).sum::<usize>() as f64 / jobs.len() as f64
+                batched_run_jobs as f64 / jobs.len() as f64
             },
         };
         let keep_batch = options.execution == GroupedExecution::Fused
@@ -1226,6 +1242,7 @@ impl<T: Scalar> GroupedPlan<T> {
         };
         let mut prepared = PreparedGroupedJobs {
             options,
+            scalar,
             gemm_ops: GemmOps {
                 a: Trans::N,
                 b: Trans::N,
@@ -1361,7 +1378,26 @@ impl<T: Scalar> GroupedPlan<T> {
         let required_lhs = batch.required_len(Operand::A);
         let required_rhs = batch.required_len(Operand::B);
         let required_out = batch.required_len(Operand::C);
-        let runs = batched_runs(&batch, &prepared);
+        let plan_runs_now = match options.execution {
+            GroupedExecution::StridedRuns => true,
+            GroupedExecution::Auto => options.strided_runs,
+            _ => false,
+        };
+        let (runs, batched_run_jobs): (Vec<GemmRun>, usize) = if plan_runs_now {
+            let runs = batched_runs(&batch, &prepared);
+            let covered = runs.iter().map(|run| run.len).sum();
+            (runs, covered)
+        } else {
+            let covered = batched_runs_iter(&batch, &prepared)
+                .map(|run| run.len)
+                .sum();
+            (Vec::new(), covered)
+        };
+        if options.execution == GroupedExecution::StridedRuns && runs.is_empty() {
+            return Err(strided_runs_unavailable(
+                "batch forms no batched strided run",
+            ));
+        }
         job_distribution.sort_unstable();
         let summary = GroupedSummary {
             job_count: gemm_jobs.len(),
@@ -1375,27 +1411,16 @@ impl<T: Scalar> GroupedPlan<T> {
             run_coverage: if gemm_jobs.is_empty() {
                 0.0
             } else {
-                runs.iter().map(|run| run.len).sum::<usize>() as f64 / gemm_jobs.len() as f64
+                batched_run_jobs as f64 / gemm_jobs.len() as f64
             },
         };
         let keep_batch = matches!(
             options.execution,
             GroupedExecution::Fused | GroupedExecution::Auto
         );
-        let plan_runs_now = match options.execution {
-            GroupedExecution::StridedRuns => {
-                if runs.is_empty() {
-                    return Err(strided_runs_unavailable(
-                        "batch forms no batched strided run",
-                    ));
-                }
-                true
-            }
-            GroupedExecution::Auto => options.strided_runs && !runs.is_empty(),
-            _ => false,
-        };
         let mut prepared = PreparedGroupedJobs {
             options,
+            scalar: batch.scalar(),
             gemm_ops: ops,
             has_padded_output,
             fused_batch: None,
@@ -1412,7 +1437,7 @@ impl<T: Scalar> GroupedPlan<T> {
             items: Vec::new(),
             max_item_work: max_job_work,
         };
-        if plan_runs_now {
+        if !runs.is_empty() {
             plan_runs_from_gemm(&mut prepared, batch.jobs(), runs)?;
         }
         if keep_batch {
@@ -1508,8 +1533,10 @@ impl<T: Scalar> GroupedPlan<T> {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Contract`] when tcontract rejects a child problem; the
-    /// error names the lowest original id with that geometry.
+    /// Returns [`GroupedError::ScalarMismatch`] when `prepared` was prepared
+    /// for a different scalar type than `T`, or [`Error::Contract`] when
+    /// tcontract rejects a child problem; the error names the lowest original
+    /// id with that geometry.
     pub fn from_prepared(
         prepared: PreparedGroupedJobs,
         ops: [Op; 3],
@@ -1551,10 +1578,12 @@ impl<T: Scalar> GroupedPlan<T> {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Contract`] when `child` fails, and
-    /// [`GroupedError::ChildMismatch`] when it returns a plan for another
-    /// problem. Both name the lowest original job id with the child's geometry;
-    /// construction stops at the first failing child in child-index order.
+    /// Returns [`GroupedError::ScalarMismatch`] when `prepared` was prepared
+    /// for a different scalar type than `T`, [`Error::Contract`] when `child`
+    /// fails, and [`GroupedError::ChildMismatch`] when it returns a plan for
+    /// another problem. Both child errors name the lowest original job id with
+    /// the child's geometry; construction stops at the first failing child in
+    /// child-index order.
     ///
     /// # Examples
     ///
@@ -1648,6 +1677,13 @@ impl<T: Scalar> GroupedPlan<T> {
     where
         F: FnMut(&ChildKey) -> tcontract::Result<Arc<Plan<T>>>,
     {
+        let expected_scalar = scalar_kind(T::STORAGE);
+        if prepared.scalar != expected_scalar {
+            return Err(grouped(GroupedError::ScalarMismatch {
+                expected: expected_scalar,
+                actual: prepared.scalar,
+            }));
+        }
         let expected_fused_ops = batch_tcontract_ops::<T>(prepared.gemm_ops);
         let selected = match prepared.options.execution {
             GroupedExecution::Fused => {
@@ -1667,29 +1703,35 @@ impl<T: Scalar> GroupedPlan<T> {
                 }
                 GroupedExecution::StridedRuns
             }
-            GroupedExecution::Auto => {
-                let has_runs = !prepared.runs.is_empty()
-                    || prepared
-                        .fused_batch
-                        .as_ref()
-                        .is_some_and(|b| !batched_runs(b, &prepared.jobs).is_empty());
-                let eligible = RouteEligibility {
-                    fused: !verify
-                        && ops == expected_fused_ops
-                        && config.partition.is_none()
-                        && prepared.fused_batch.is_some(),
-                    strided_runs: has_runs,
-                };
-                route_select::select_with_row(
-                    row,
-                    &prepared.summary,
-                    prepared.work,
-                    T::IS_COMPLEX,
-                    prepared.options.expected_width(),
-                    eligible,
-                    prepared.options.strided_runs(),
-                )
-            }
+            GroupedExecution::Auto => match row {
+                None => {
+                    if prepared.options.strided_runs() && !prepared.runs.is_empty() {
+                        GroupedExecution::StridedRuns
+                    } else {
+                        GroupedExecution::PerJob
+                    }
+                }
+                Some(_) => {
+                    let has_runs = !prepared.runs.is_empty()
+                        || (prepared.summary.run_coverage > 0.0 && prepared.fused_batch.is_some());
+                    let eligible = RouteEligibility {
+                        fused: !verify
+                            && ops == expected_fused_ops
+                            && config.partition.is_none()
+                            && prepared.fused_batch.is_some(),
+                        strided_runs: has_runs,
+                    };
+                    route_select::select_with_row(
+                        row,
+                        &prepared.summary,
+                        prepared.work,
+                        T::IS_COMPLEX,
+                        prepared.options.expected_width(),
+                        eligible,
+                        prepared.options.strided_runs(),
+                    )
+                }
+            },
         };
 
         if selected == GroupedExecution::Fused {
@@ -3131,10 +3173,13 @@ fn compact_batch(jobs: &[GroupedGemmJob], scalar: ScalarKind) -> Option<GemmBatc
     batch.ok()
 }
 
-fn batched_runs(batch: &GemmBatch, sorted: &[PreparedJob]) -> Vec<GemmRun> {
+fn batched_runs_iter<'a>(
+    batch: &'a GemmBatch,
+    sorted: &'a [PreparedJob],
+) -> impl Iterator<Item = GemmRun> + Clone + 'a {
     let jobs = batch.jobs();
     let nonempty = &sorted[..sorted.partition_point(|job| job.meta.out_len != 0)];
-    let batched = |run: &&GemmRun| {
+    batch.runs().iter().copied().filter(move |run| {
         let first = &jobs[run.first];
         if run.len < 2 || first.m == 0 || first.n == 0 {
             return false;
@@ -3151,9 +3196,13 @@ fn batched_runs(batch: &GemmBatch, sorted: &[PreparedJob]) -> Vec<GemmRun> {
         let inside = nonempty.partition_point(|job| job.meta.out_offset <= hi)
             - nonempty.partition_point(|job| job.meta.out_offset < lo);
         inside == run.len
-    };
-    let mut runs = Vec::with_capacity(batch.runs().iter().filter(batched).count());
-    runs.extend(batch.runs().iter().filter(batched).copied());
+    })
+}
+
+fn batched_runs(batch: &GemmBatch, sorted: &[PreparedJob]) -> Vec<GemmRun> {
+    let iter = batched_runs_iter(batch, sorted);
+    let mut runs = Vec::with_capacity(iter.clone().count());
+    runs.extend(iter);
     runs
 }
 
