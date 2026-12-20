@@ -33,7 +33,9 @@
 //! einsum_into(&mut Exec::serial(), &spec, &inputs, &mut dv).unwrap();
 //! assert_eq!(d, [4.0, 6.0]);
 //! ```
-#![forbid(unsafe_code)]
+// Production code has no `unsafe`; unit tests may install a counting
+// allocator to pin preparation allocation counts (#128).
+#![cfg_attr(not(test), forbid(unsafe_code))]
 #![warn(missing_docs)]
 #![warn(missing_debug_implementations)]
 

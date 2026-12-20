@@ -140,6 +140,166 @@ class FitRoutesEligibilityTests(unittest.TestCase):
                         "99",
                         "--cpus",
                         "16",
+                        "--host-mhz",
+                        "3200",
+                        "--nproc",
+                        "16",
+                        "--default-width",
+                        "1",
+                        str(export_path),
+                    ]
+                )
+            emit_buf = io.StringIO()
+            with contextlib.redirect_stdout(emit_buf):
+                emit_rc = fit_routes.main(
+                    [
+                        "--vendor",
+                        "TestVendor",
+                        "--family",
+                        "6",
+                        "--model",
+                        "99",
+                        "--cpus",
+                        "16",
+                        "--host-mhz",
+                        "3200",
+                        "--nproc",
+                        "16",
+                        "--default-width",
+                        "1",
+                        "--emit-rust",
+                        str(export_path),
+                    ]
+                )
+        self.assertEqual(rc, 0)
+        self.assertEqual(emit_rc, 0)
+        out = buf.getvalue()
+        emitted = emit_buf.getvalue()
+        self.assertIn(
+            "provenance: host=test-host cpu_mhz=3200 nproc=16 corpus_digest=",
+            out,
+            out,
+        )
+        # `bad_sr` must be predicted as `strided_runs` and reported as >10%
+        # regret (200%), NOT masked by `run_job_coverage: None`; the
+        # forced-route rows timed ok are the eligibility signal.
+        self.assertIn("over_10pct=1", out, out)
+        self.assertIn(
+            "call=bad_sr w=1 auto=strided_runs(1500.0ns) best=per_job(500.0ns) "
+            "regret=200.0% eligible=fused,strided_runs",
+            out,
+        )
+        self.assertIn("cpu_mhz: 3200,", emitted)
+        self.assertIn("nproc: 16,", emitted)
+
+    def test_absent_forced_route_omitted_from_eligible_and_selection(self) -> None:
+        # Three calls with all routes where strided_runs is fastest and fused
+        # is second fastest, plus two calls where one forced route has no ok
+        # timed row (strided_runs omitted on `no_sr`, fused has measured_ns=None
+        # on `no_fused`). Absence only means no ok timed row for that route at
+        # this call/width; Auto must not pick the absent route and `eligible=`
+        # must list only the forced routes with an ok timed row.
+        calls = []
+        rows = []
+        specs = [
+            ("train_1", 1000, 1000.0, 300.0, 100.0),
+            ("train_2", 2000, 2000.0, 600.0, 200.0),
+            ("train_3", 4000, 4000.0, 1200.0, 400.0),
+            # `strided_runs` has no ok row: Auto falls back from strided_runs
+            # (predicted fastest) to fused, which is actually 3x slower than
+            # per_job (200% regret), and eligible lists only `fused`.
+            ("no_sr", 1500, 500.0, 1500.0, None),
+            # `fused` has measured_ns=None (ignored by load_exports): Auto
+            # picks strided_runs, which is actually 2.4x slower than per_job
+            # (140% regret), and eligible lists only `strided_runs`.
+            ("no_fused", 1500, 500.0, None, 1200.0),
+        ]
+        for cid, work, pj_ns, fused_ns, sr_ns in specs:
+            calls.append(
+                {
+                    "call_id": cid,
+                    "dtype": "float64",
+                    "multiplicity": 1,
+                    "jobs": 4,
+                    "distinct_geometries": 1,
+                    "work": work,
+                    "largest_job_share": 0.25,
+                    "run_job_coverage": None,
+                }
+            )
+            for j in range(4):
+                rows.append(
+                    {
+                        "kind": "job",
+                        "call_id": cid,
+                        "job": j,
+                        "m": 5,
+                        "n": 5,
+                        "k": work // 100,
+                    }
+                )
+            rows.append(
+                {
+                    "kind": "call",
+                    "dtype": "float64",
+                    "call_id": cid,
+                    "width": 1,
+                    "route": "per_job",
+                    "measured_ns": pj_ns,
+                }
+            )
+            if fused_ns is not None or cid == "no_fused":
+                rows.append(
+                    {
+                        "kind": "call",
+                        "dtype": "float64",
+                        "call_id": cid,
+                        "width": 1,
+                        "route": "fused",
+                        "measured_ns": fused_ns,
+                    }
+                )
+            if sr_ns is not None:
+                rows.append(
+                    {
+                        "kind": "call",
+                        "dtype": "float64",
+                        "call_id": cid,
+                        "width": 1,
+                        "route": "strided_runs",
+                        "measured_ns": sr_ns,
+                    }
+                )
+
+        doc = {
+            "format": fit_routes.EXPECTED_FORMAT,
+            "metadata": {
+                "campaign_commit": "test",
+                "host_class": "test-host",
+                "captures": [{"stem": "cap0", "sha256": "0" * 64}],
+                "calls": calls,
+            },
+            "rows": rows,
+        }
+        with tempfile.TemporaryDirectory() as tmpdir:
+            export_path = Path(tmpdir) / "export.json"
+            export_path.write_text(json.dumps(doc), encoding="utf-8")
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = fit_routes.main(
+                    [
+                        "--vendor",
+                        "TestVendor",
+                        "--family",
+                        "6",
+                        "--model",
+                        "99",
+                        "--cpus",
+                        "16",
+                        "--host-mhz",
+                        "3200",
+                        "--nproc",
+                        "16",
                         "--default-width",
                         "1",
                         str(export_path),
@@ -147,10 +307,71 @@ class FitRoutesEligibilityTests(unittest.TestCase):
                 )
         self.assertEqual(rc, 0)
         out = buf.getvalue()
-        # `bad_sr` must be predicted as `strided_runs` and reported as >10%
-        # regret (200%), NOT masked by `run_job_coverage: None`.
-        self.assertIn("over_10pct=1", out, out)
-        self.assertIn("call=bad_sr w=1 auto=strided_runs(1500.0ns) best=per_job(500.0ns) regret=200.0%", out)
+        self.assertIn("over_10pct=2", out, out)
+        self.assertIn(
+            "call=no_sr w=1 auto=fused(1500.0ns) best=per_job(500.0ns) "
+            "regret=200.0% eligible=fused\n",
+            out,
+        )
+        self.assertIn(
+            "call=no_fused w=1 auto=strided_runs(1200.0ns) best=per_job(500.0ns) "
+            "regret=140.0% eligible=strided_runs\n",
+            out,
+        )
+
+    def test_rejects_missing_non_positive_or_mismatched_host_provenance(self) -> None:
+        base_prefix = [
+            "--vendor",
+            "TestVendor",
+            "--family",
+            "6",
+            "--model",
+            "99",
+            "--cpus",
+            "16",
+        ]
+        # Missing --host-mhz or --nproc must fail argument parsing.
+        for missing_argv in (
+            [*base_prefix, "--nproc", "16", "unused.json"],
+            [*base_prefix, "--host-mhz", "3200", "unused.json"],
+        ):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as cm:
+                fit_routes.main(missing_argv)
+            self.assertEqual(cm.exception.code, 2)
+
+        # Non-positive --host-mhz or --nproc must be rejected.
+        for bad_mhz, bad_nproc in (("0", "16"), ("-3200", "16"), ("3200", "0"), ("3200", "-16")):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                rc = fit_routes.main(
+                    [
+                        *base_prefix,
+                        "--host-mhz",
+                        bad_mhz,
+                        "--nproc",
+                        bad_nproc,
+                        "unused.json",
+                    ]
+                )
+            self.assertEqual(rc, 2)
+            self.assertIn("positive", err.getvalue())
+
+        # --nproc must equal --cpus.
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc = fit_routes.main(
+                [
+                    *base_prefix,
+                    "--host-mhz",
+                    "3200",
+                    "--nproc",
+                    "32",
+                    "unused.json",
+                ]
+            )
+        self.assertEqual(rc, 2)
+        self.assertIn("--nproc (32) must equal --cpus (16)", err.getvalue())
 
 
 if __name__ == "__main__":

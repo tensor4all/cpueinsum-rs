@@ -207,7 +207,7 @@ fn prepare_gemm_batch(
 }
 
 #[test]
-fn gemm_batch_auto_with_empty_table_matches_per_job_allocations_on_run_capable_batch() {
+fn gemm_batch_auto_matches_selected_route_allocations_on_run_capable_batch() {
     let ops = GemmOps {
         a: Trans::N,
         b: Trans::N,
@@ -223,13 +223,11 @@ fn gemm_batch_auto_with_empty_table_matches_per_job_allocations_on_run_capable_b
 
         let (auto_calls, auto_bytes, auto_plan) =
             prepare_gemm_batch(batch.clone(), GroupedOptions::default());
-        let (per_job_calls, per_job_bytes, per_job_plan) = prepare_gemm_batch(
-            batch,
-            GroupedOptions::default().with_execution(GroupedExecution::PerJob),
-        );
-
-        assert_eq!(auto_plan.selected_execution(), GroupedExecution::PerJob);
-        assert_eq!(per_job_plan.selected_execution(), GroupedExecution::PerJob);
+        let selected = auto_plan.selected_execution();
+        assert_ne!(selected, GroupedExecution::Auto);
+        let (forced_calls, forced_bytes, forced_plan) =
+            prepare_gemm_batch(batch, GroupedOptions::default().with_execution(selected));
+        assert_eq!(forced_plan.selected_execution(), selected);
         if count >= 2 {
             assert_eq!(
                 auto_plan.summary().run_coverage,
@@ -237,22 +235,25 @@ fn gemm_batch_auto_with_empty_table_matches_per_job_allocations_on_run_capable_b
                 "descriptor must be run-capable ({count} jobs)"
             );
         }
-        // With FITTED_ROWS empty, Auto falls back to PerJob without collecting
-        // a run vector for eligibility or summary.
+        // Auto must not allocate beyond the route it selected: with an empty
+        // table that is PerJob (no run vector for eligibility); once a host row
+        // selects StridedRuns or Fused, it matches that forced route instead.
         assert_eq!(
-            auto_calls, per_job_calls,
-            "Auto must match PerJob allocation count ({count} jobs)"
+            auto_calls, forced_calls,
+            "Auto must match {selected:?} allocation count ({count} jobs)"
         );
         assert_eq!(
-            auto_bytes, per_job_bytes,
-            "Auto must match PerJob requested bytes ({count} jobs)"
+            auto_bytes, forced_bytes,
+            "Auto must match {selected:?} requested bytes ({count} jobs)"
         );
-        match single_calls {
-            None => single_calls = Some(auto_calls),
-            Some(base) => assert_eq!(
-                auto_calls, base,
-                "run-capable GemmBatch ({count} jobs) must not allocate extra run vectors vs 1 job"
-            ),
+        if selected == GroupedExecution::PerJob {
+            match single_calls {
+                None => single_calls = Some(auto_calls),
+                Some(base) => assert_eq!(
+                    auto_calls, base,
+                    "run-capable GemmBatch ({count} jobs) must not allocate extra run vectors vs 1 job"
+                ),
+            }
         }
     }
 }
