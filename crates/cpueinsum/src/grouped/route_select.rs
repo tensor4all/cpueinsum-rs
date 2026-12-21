@@ -152,9 +152,11 @@ pub(crate) struct RouteEligibility {
 /// logical CPUs, shared worker host, `powersave`, `no_turbo=1`, nominal 2200
 /// MHz, widths 1/4/8/24) has been measured and fitted for `DType::F64` and
 /// `DType::C64` (see `docs/worklogs/grouped-auto-route.md` for the generated
-/// `RouteTableRow` entries and >10% regret tables), and exclusive `evo2`
-/// timings remain pending. Activating any non-empty row in `FITTED_ROWS`
-/// currently requires code changes beyond this table:
+/// `RouteTableRow` entries and >10% regret tables). Those rows are recorded in
+/// the worklog only and do not yet meet the A/A-gated, exclusive-host,
+/// `performance`-governor bar in `docs/worklogs/grouped-auto-route.md`, while
+/// exclusive `evo2` timings remain pending. Activating any non-empty row in
+/// `FITTED_ROWS` also currently requires code changes beyond this table:
 ///
 /// 1. On Linux, the first `host_row` call triggers `CpuClass::detect()`
 ///    (`std::fs::read_to_string("/proc/cpuinfo")`, 13 allocations), breaking
@@ -163,8 +165,11 @@ pub(crate) struct RouteEligibility {
 ///    `crates/cpueinsum-blas/tests/alloc_free.rs`.
 /// 2. When a row matches the host, `select_with_row` ignores
 ///    `legacy_strided_runs`, breaking 13 existing tests/doctests that call
-///    `GroupedOptions::default().with_strided_runs(true)` and assert
-///    `!plan.strided_runs().is_empty()`.
+///    `GroupedOptions::default().with_strided_runs(true)` and expect batched
+///    strided runs to be planned (12 asserting `strided_runs()` counts or
+///    entries, one of which also asserts `selected_execution() ==
+///    GroupedExecution::StridedRuns`, and 1 asserting the batched-run child
+///    and item layout).
 /// 3. High-width (>10%) regret outliers (up to 4620.8% on `f64` at width 24)
 ///    stem from `RouteFit::predict_ns` not modelling `per_job` intra-job lane
 ///    parallelism and full-width fused barrier variance on a shared host.
