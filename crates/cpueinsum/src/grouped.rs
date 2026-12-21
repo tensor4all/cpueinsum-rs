@@ -319,10 +319,11 @@ pub enum GroupedExecution {
     /// Choose the kernel route once at preparation from the prepare-time
     /// [`GroupedSummary`] and the host's offline-fitted `t4a-cost` route row
     /// (at [`GroupedOptions::expected_width`] when set, or the row's default
-    /// width). With no fitted row for the host class and dtype (the current
-    /// state while tensor4all/cpueinsum-benchmark#18 has no accepted corpus
-    /// timings), keeps the historical per-job route — or batched strided runs
-    /// when [`GroupedOptions::with_strided_runs`] is set.
+    /// width). An explicit [`GroupedOptions::with_strided_runs`] opt-in always
+    /// selects batched strided runs when the batch forms one. Otherwise, with
+    /// no fitted row for the host class and dtype — or when the effective width
+    /// is not one of the row's fitted widths — keeps the historical per-job
+    /// route.
     #[default]
     Auto,
     /// Execute one child per job, as `Auto` does without strided runs.
@@ -396,8 +397,11 @@ impl GroupedOptions {
     ///
     /// Because the route is fixed once at preparation and never re-decided at
     /// execution, callers that run on a known thread budget can pass it here so
-    /// a fitted route model prices fused vs. per-job execution at that width.
-    /// Passing `0` clears the hint (the fitted row's default width is used).
+    /// a fitted route model prices candidate routes at that width. Passing `0`
+    /// clears the hint (the fitted row's default width is used). When the
+    /// effective width is not one of the fitted row's measured widths, `Auto`
+    /// keeps the legacy per-job route (or batched strided runs when
+    /// [`GroupedOptions::with_strided_runs`] is set).
     pub const fn with_expected_width(mut self, width: usize) -> Self {
         self.expected_width = NonZeroUsize::new(width);
         self
@@ -1104,6 +1108,19 @@ impl<T: Scalar> GroupedPlan<T> {
         jobs: &[GroupedGemmJob],
         options: GroupedOptions,
     ) -> Result<PreparedGroupedJobs> {
+        let row = if options.execution == GroupedExecution::Auto && !jobs.is_empty() {
+            route_select::host_row(T::STORAGE)
+        } else {
+            None
+        };
+        Self::prepare_jobs_with_row(jobs, options, row)
+    }
+
+    fn prepare_jobs_with_row(
+        jobs: &[GroupedGemmJob],
+        options: GroupedOptions,
+        row: Option<&RouteTableRow>,
+    ) -> Result<PreparedGroupedJobs> {
         let mut prepared = Vec::with_capacity(jobs.len());
         let mut required_lhs = 0;
         let mut required_rhs = 0;
@@ -1255,7 +1272,7 @@ impl<T: Scalar> GroupedPlan<T> {
         };
         let keep_batch = options.execution == GroupedExecution::Fused
             || (options.execution == GroupedExecution::Auto
-                && route_select::host_row(T::STORAGE).is_some());
+                && row.is_some_and(|row| row.routes_width(options.expected_width())));
         let fused_batch = if options.execution == GroupedExecution::Fused {
             Some(batch.ok_or_else(|| fused_unavailable("invalid GEMM descriptor"))?)
         } else if keep_batch {
@@ -1677,14 +1694,14 @@ impl<T: Scalar> GroupedPlan<T> {
     where
         F: FnMut(&ChildKey) -> tcontract::Result<Arc<Plan<T>>>,
     {
-        Self::with_children_and_row(
-            prepared,
-            ops,
-            config,
-            verify,
-            route_select::host_row(T::STORAGE),
-            child,
-        )
+        let row = if prepared.options.execution == GroupedExecution::Auto
+            && prepared.summary.job_count > 0
+        {
+            route_select::host_row(T::STORAGE)
+        } else {
+            None
+        };
+        Self::with_children_and_row(prepared, ops, config, verify, row, child)
     }
 
     /// Resolve the kernel route once at prepare time using `row` when

@@ -120,6 +120,9 @@ fn vendor_plan_construction_reuses_group_order_storage() {
     });
     println!("plan allocations: multi-axis binary native={native}, vendor={vendor}");
     let multi_axis = (native, vendor);
+    // Warm `t4a_cost::CpuClass::detect`'s process-wide `OnceLock` outside the
+    // armed allocation window before measuring grouped plan construction.
+    let _ = cpueinsum::GroupedPlan::<f64>::new(&[GroupedGemmJob::new(0, 0, 0, 1, 1, 1)], &config);
     let mut groups = Vec::new();
     for count in [0, 1, 5, 32] {
         let jobs: Vec<_> = (0..count)

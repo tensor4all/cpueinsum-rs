@@ -551,10 +551,20 @@ fn route_fixture_jobs() -> [GroupedGemmJob; 6] {
     ]
 }
 
+/// A prepare-time width no shipped fitted row is routed at, so plain `Auto`
+/// keeps the legacy per-job route on every host.
+const UNROUTED_WIDTH: usize = 2;
+
 /// Every route a caller can ask for, by name.
 fn route_options() -> [(&'static str, GroupedOptions); 5] {
+    assert!(route_select::FITTED_ROWS
+        .iter()
+        .all(|row| !row.fitted_widths.contains(&UNROUTED_WIDTH)));
     [
-        ("auto", GroupedOptions::default()),
+        (
+            "auto",
+            GroupedOptions::default().with_expected_width(UNROUTED_WIDTH),
+        ),
         ("auto+runs", runs_on()),
         (
             "per-job",
@@ -1238,6 +1248,7 @@ fn synthetic_route_row(
             nproc: 16,
         },
         default_width: 1,
+        fitted_widths: &[1, 16],
         per_job: route_select::RouteFit {
             fit: ItemFit {
                 fixed_ns: 200.0,
@@ -1287,6 +1298,103 @@ fn host_row_lookup_matches_cpu_class_and_dtype() {
     assert_eq!(route_select::row_in(&table, &exact, DType::F64), Some(&row));
     assert_eq!(route_select::row_in(&table, &exact, DType::C64), None);
     assert_eq!(route_select::row_in(&table, &wrong_cpus, DType::F64), None);
+}
+
+#[test]
+fn select_with_row_honours_strided_opt_in_and_fitted_widths() {
+    use route_select::{select_with_row, RouteEligibility};
+    // Two 2x2x2 jobs (8 multiply-adds each), one geometry, one strided run.
+    let summary = GroupedSummary {
+        job_count: 2,
+        distinct_geometries: 1,
+        job_work: vec![8, 8],
+        largest_job_work_share: 0.5,
+        run_coverage: 1.0,
+    };
+    let sr_fit = route_select::RouteFit {
+        fit: t4a_cost::ItemFit {
+            fixed_ns: 10.0,
+            muladds_per_ns: 100.0,
+            parallel_ns: 10.0,
+            per_width_ns: 1.0,
+            slow: 0.0,
+            slow_per_width_ns: 0.0,
+            gain_margin: 0.05,
+        },
+        task_ns: 1.0,
+        per_geometry_ns: 1.0,
+        tile_muladds: 0.0,
+    };
+    let per_job_row = synthetic_route_row(10.0, 10.0, 5_000.0, 10.0, None);
+    let sr_row = synthetic_route_row(10.0, 10.0, 5_000.0, 10.0, Some(sr_fit));
+    let both = RouteEligibility {
+        fused: true,
+        strided_runs: true,
+    };
+    let no_runs = RouteEligibility {
+        fused: true,
+        strided_runs: false,
+    };
+    let select = |row, width, eligible, legacy| {
+        select_with_row(row, &summary, 16, false, width, eligible, legacy)
+    };
+    use GroupedExecution::{PerJob, StridedRuns};
+    // No row: legacy behaviour.
+    assert_eq!(select(None, Some(1), both, false), PerJob);
+    assert_eq!(select(None, Some(1), both, true), StridedRuns);
+    assert_eq!(select(None, Some(1), no_runs, true), PerJob);
+    // An explicit strided-runs opt-in wins over a row that predicts PerJob.
+    assert_eq!(select(Some(&per_job_row), Some(1), both, false), PerJob);
+    assert_eq!(select(Some(&per_job_row), Some(1), both, true), StridedRuns);
+    assert_eq!(select(Some(&per_job_row), Some(1), no_runs, true), PerJob);
+    // Fitted width (1, 16, or the default 1): the row routes.
+    assert_eq!(select(Some(&sr_row), Some(1), both, false), StridedRuns);
+    assert_eq!(select(Some(&sr_row), Some(16), both, false), StridedRuns);
+    assert_eq!(select(Some(&sr_row), None, both, false), StridedRuns);
+    // Width the row was not fitted at: legacy behaviour.
+    assert_eq!(select(Some(&sr_row), Some(2), both, false), PerJob);
+    assert_eq!(select(Some(&sr_row), Some(2), both, true), StridedRuns);
+    assert!(sr_row.routes_width(None));
+    assert!(sr_row.routes_width(Some(1)));
+    assert!(sr_row.routes_width(Some(16)));
+    assert!(!sr_row.routes_width(Some(2)));
+
+    // `prepare_jobs_with_row` drops `fused_batch` when the effective width is
+    // not in the row's `fitted_widths` and keeps it at every fitted width
+    // (tested unconditionally with a fixed synthetic row regardless of host).
+    let jobs = route_fixture_jobs();
+    let unfitted = GroupedPlan::<f64>::prepare_jobs_with_row(
+        &jobs,
+        GroupedOptions::default().with_expected_width(UNROUTED_WIDTH),
+        Some(&sr_row),
+    )
+    .unwrap();
+    assert!(unfitted.fused_batch.is_none());
+
+    for opts in [
+        GroupedOptions::default(),
+        GroupedOptions::default().with_expected_width(1),
+        GroupedOptions::default().with_expected_width(16),
+    ] {
+        let fitted = GroupedPlan::<f64>::prepare_jobs_with_row(&jobs, opts, Some(&sr_row)).unwrap();
+        assert!(fitted.fused_batch.is_some());
+    }
+
+    let no_row = GroupedPlan::<f64>::prepare_jobs_with_row(
+        &jobs,
+        GroupedOptions::default().with_expected_width(1),
+        None,
+    )
+    .unwrap();
+    assert!(no_row.fused_batch.is_none());
+
+    let forced_fused = GroupedPlan::<f64>::prepare_jobs_with_row(
+        &jobs,
+        GroupedOptions::default().with_execution(GroupedExecution::Fused),
+        None,
+    )
+    .unwrap();
+    assert!(forced_fused.fused_batch.is_some());
 }
 
 #[test]

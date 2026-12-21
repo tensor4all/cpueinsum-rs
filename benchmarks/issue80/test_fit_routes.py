@@ -191,6 +191,7 @@ class FitRoutesEligibilityTests(unittest.TestCase):
         )
         self.assertIn("cpu_mhz: 3200,", emitted)
         self.assertIn("nproc: 16,", emitted)
+        self.assertIn("fitted_widths: &[1],", emitted)
 
     def test_absent_forced_route_omitted_from_eligible_and_selection(self) -> None:
         # Three calls with all routes where strided_runs is fastest and fused
@@ -372,6 +373,176 @@ class FitRoutesEligibilityTests(unittest.TestCase):
             )
         self.assertEqual(rc, 2)
         self.assertIn("--nproc (32) must equal --cpus (16)", err.getvalue())
+
+    def test_emit_rust_includes_sorted_fitted_widths(self) -> None:
+        calls = [
+            {
+                "call_id": "c0",
+                "dtype": "float64",
+                "multiplicity": 1,
+                "jobs": 4,
+                "distinct_geometries": 1,
+                "work": 1000,
+                "largest_job_share": 0.25,
+                "run_job_coverage": None,
+            }
+        ]
+        rows = [
+            {"kind": "job", "call_id": "c0", "job": j, "m": 5, "n": 5, "k": 10}
+            for j in range(4)
+        ]
+        # Deliberately unsorted widths (8, 1, 4) with both per_job and fused,
+        # plus width 16 with only per_job (must not be listed as fitted).
+        for width in (8, 1, 4):
+            rows.append(
+                {
+                    "kind": "call",
+                    "dtype": "float64",
+                    "call_id": "c0",
+                    "width": width,
+                    "route": "per_job",
+                    "measured_ns": 1000.0 / width,
+                }
+            )
+            rows.append(
+                {
+                    "kind": "call",
+                    "dtype": "float64",
+                    "call_id": "c0",
+                    "width": width,
+                    "route": "fused",
+                    "measured_ns": 1200.0 / width,
+                }
+            )
+        rows.append(
+            {
+                "kind": "call",
+                "dtype": "float64",
+                "call_id": "c0",
+                "width": 16,
+                "route": "per_job",
+                "measured_ns": 100.0,
+            }
+        )
+
+        doc = {
+            "format": fit_routes.EXPECTED_FORMAT,
+            "metadata": {
+                "campaign_commit": "test",
+                "host_class": "test-host",
+                "captures": [{"stem": "cap0", "sha256": "0" * 64}],
+                "calls": calls,
+            },
+            "rows": rows,
+        }
+        with tempfile.TemporaryDirectory() as tmpdir:
+            export_path = Path(tmpdir) / "export.json"
+            export_path.write_text(json.dumps(doc), encoding="utf-8")
+            emit_buf = io.StringIO()
+            with contextlib.redirect_stdout(emit_buf):
+                rc = fit_routes.main(
+                    [
+                        "--vendor",
+                        "TestVendor",
+                        "--family",
+                        "6",
+                        "--model",
+                        "99",
+                        "--cpus",
+                        "16",
+                        "--host-mhz",
+                        "3200",
+                        "--nproc",
+                        "16",
+                        "--default-width",
+                        "1",
+                        "--emit-rust",
+                        str(export_path),
+                    ]
+                )
+        self.assertEqual(rc, 0)
+        emitted = emit_buf.getvalue()
+        self.assertIn("default_width: 1,\n        fitted_widths: &[1, 4, 8],", emitted)
+
+    def test_disjoint_widths_skip_emitting_row(self) -> None:
+        calls = [
+            {
+                "call_id": "c0",
+                "dtype": "float64",
+                "multiplicity": 1,
+                "jobs": 4,
+                "distinct_geometries": 1,
+                "work": 1000,
+                "largest_job_share": 0.25,
+                "run_job_coverage": None,
+            }
+        ]
+        rows = [
+            {"kind": "job", "call_id": "c0", "job": j, "m": 5, "n": 5, "k": 10}
+            for j in range(4)
+        ]
+        # per_job is timed only at width 1, fused only at width 4: no width has
+        # a comparable route pair, so no row may be emitted.
+        rows.append(
+            {
+                "kind": "call",
+                "dtype": "float64",
+                "call_id": "c0",
+                "width": 1,
+                "route": "per_job",
+                "measured_ns": 1000.0,
+            }
+        )
+        rows.append(
+            {
+                "kind": "call",
+                "dtype": "float64",
+                "call_id": "c0",
+                "width": 4,
+                "route": "fused",
+                "measured_ns": 300.0,
+            }
+        )
+
+        doc = {
+            "format": fit_routes.EXPECTED_FORMAT,
+            "metadata": {
+                "campaign_commit": "test",
+                "host_class": "test-host",
+                "captures": [{"stem": "cap0", "sha256": "0" * 64}],
+                "calls": calls,
+            },
+            "rows": rows,
+        }
+        with tempfile.TemporaryDirectory() as tmpdir:
+            export_path = Path(tmpdir) / "export.json"
+            export_path.write_text(json.dumps(doc), encoding="utf-8")
+            emit_buf = io.StringIO()
+            err_buf = io.StringIO()
+            with contextlib.redirect_stdout(emit_buf), contextlib.redirect_stderr(err_buf):
+                rc = fit_routes.main(
+                    [
+                        "--vendor",
+                        "TestVendor",
+                        "--family",
+                        "6",
+                        "--model",
+                        "99",
+                        "--cpus",
+                        "16",
+                        "--host-mhz",
+                        "3200",
+                        "--nproc",
+                        "16",
+                        "--default-width",
+                        "1",
+                        "--emit-rust",
+                        str(export_path),
+                    ]
+                )
+        self.assertEqual(rc, 0)
+        self.assertNotIn("RouteTableRow {", emit_buf.getvalue())
+        self.assertIn("skipping float64: no width has both per_job and another route", err_buf.getvalue())
 
 
 if __name__ == "__main__":

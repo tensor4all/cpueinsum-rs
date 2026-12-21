@@ -11,7 +11,10 @@
 //!
 //! With no fitted row for the host class and dtype, `Auto` keeps the historical
 //! per-job behaviour (or batched strided runs when opted in via
-//! [`GroupedOptions::with_strided_runs`]).
+//! [`GroupedOptions::with_strided_runs`]). The same legacy behaviour applies
+//! when a row exists but the prepare-time width is not one of the row's
+//! [`RouteTableRow::fitted_widths`], and an explicit
+//! [`GroupedOptions::with_strided_runs`] opt-in always wins over a row.
 
 use t4a_cost::{CpuClass, ItemFit};
 use tcontract::api::DType;
@@ -130,12 +133,28 @@ pub(crate) struct RouteTableRow {
     /// Width assumed when the caller does not specify
     /// [`super::GroupedOptions::with_expected_width`].
     pub default_width: usize,
+    /// Widths the row was actually fitted (and routed) at. At any other
+    /// prepare-time width the selector keeps the legacy behaviour.
+    pub fitted_widths: &'static [usize],
     /// Fitted cost model for the per-job route (baseline).
     pub per_job: RouteFit,
     /// Fitted cost model for the fused route.
     pub fused: RouteFit,
     /// Optional fitted cost model for the batched strided-runs route.
     pub strided_runs: Option<RouteFit>,
+}
+
+impl RouteTableRow {
+    /// Effective prepare-time width for `expected_width` on this row.
+    pub(crate) fn effective_width(&self, expected_width: Option<usize>) -> usize {
+        expected_width.unwrap_or(self.default_width).max(1)
+    }
+
+    /// Whether `expected_width` resolves to one of this row's `fitted_widths`.
+    pub(crate) fn routes_width(&self, expected_width: Option<usize>) -> bool {
+        self.fitted_widths
+            .contains(&self.effective_width(expected_width))
+    }
 }
 
 /// Which candidate kernel routes a given plan is eligible to execute.
@@ -148,34 +167,137 @@ pub(crate) struct RouteEligibility {
 /// Checked-in offline-fitted route rows, one per `(CpuClass, DType)` with
 /// accepted corpus timings.
 ///
-/// Currently empty: `minisforum` (`GenuineIntel`, family 6, model 183, 24
-/// logical CPUs, shared worker host, `powersave`, `no_turbo=1`, nominal 2200
-/// MHz, widths 1/4/8/24) has been measured and fitted for `DType::F64` and
-/// `DType::C64` (see `docs/worklogs/grouped-auto-route.md` for the generated
-/// `RouteTableRow` entries and >10% regret tables). Those rows are recorded in
-/// the worklog only and do not yet meet the A/A-gated, exclusive-host,
-/// `performance`-governor bar in `docs/worklogs/grouped-auto-route.md`, while
-/// exclusive `evo2` timings remain pending. Activating any non-empty row in
-/// `FITTED_ROWS` also currently requires code changes beyond this table:
-///
-/// 1. On Linux, the first `host_row` call triggers `CpuClass::detect()`
-///    (`std::fs::read_to_string("/proc/cpuinfo")`, 13 allocations), breaking
-///    the first-call / empty-group allocation gates in
-///    `crates/cpueinsum/tests/grouped_prepare_alloc.rs` and
-///    `crates/cpueinsum-blas/tests/alloc_free.rs`.
-/// 2. When a row matches the host, `select_with_row` ignores
-///    `legacy_strided_runs`, breaking 13 existing tests/doctests that call
-///    `GroupedOptions::default().with_strided_runs(true)` and expect batched
-///    strided runs to be planned (12 asserting `strided_runs()` counts or
-///    entries, one of which also asserts `selected_execution() ==
-///    GroupedExecution::StridedRuns`, and 1 asserting the batched-run child
-///    and item layout).
-/// 3. High-width (>10%) regret outliers (up to 4620.8% on `f64` at width 24)
-///    stem from `RouteFit::predict_ns` not modelling `per_job` intra-job lane
-///    parallelism and full-width fused barrier variance on a shared host.
-///
-/// See `docs/worklogs/grouped-auto-route.md` for details and follow-up items.
-pub(crate) const FITTED_ROWS: &[RouteTableRow] = &[];
+/// The `minisforum` row (`GenuineIntel`, family 6, model 183, 24 logical
+/// CPUs, shared worker host, `powersave`, `no_turbo=1`, nominal 2200 MHz,
+/// widths 1/4/8/32) is fitted from
+/// `benchmarks/issue80/exports/export-minisforum-w5.json` (campaign commit
+/// `98b470f28ef8fc064d6a00946a290c4111acb016`, corpus digest
+/// `7a791baf44a119d2`). See `docs/worklogs/grouped-auto-route.md` for the
+/// >10% regret tables and follow-up items.
+pub(crate) const FITTED_ROWS: &[RouteTableRow] = &[
+    RouteTableRow {
+        class: HostClassKey {
+            vendor: "GenuineIntel",
+            family: 6,
+            model: 183,
+            cpus: 24,
+        },
+        dtype: DType::C64,
+        provenance: FitProvenance {
+            corpus_digest: "7a791baf44a119d2",
+            campaign_commit: "98b470f28ef8fc064d6a00946a290c4111acb016",
+            host:
+                "minisforum-i9-13900hx (shared worker host, powersave, no_turbo=1, widths=1/4/8/32)",
+            cpu_mhz: 2200,
+            nproc: 24,
+        },
+        default_width: 1,
+        fitted_widths: &[1, 4, 8, 32],
+        per_job: RouteFit {
+            fit: ItemFit {
+                fixed_ns: 52.597,
+                muladds_per_ns: 6.205176,
+                parallel_ns: 7.864,
+                per_width_ns: 0.000,
+                slow: 0.0,
+                slow_per_width_ns: 0.0,
+                gain_margin: 0.1700,
+            },
+            task_ns: 10.196,
+            per_geometry_ns: 311.787,
+            tile_muladds: 0.0,
+        },
+        fused: RouteFit {
+            fit: ItemFit {
+                fixed_ns: 252.762,
+                muladds_per_ns: 1.742736,
+                parallel_ns: 24.380,
+                per_width_ns: 0.000,
+                slow: 0.0,
+                slow_per_width_ns: 0.0,
+                gain_margin: 0.2851,
+            },
+            task_ns: 36.060,
+            per_geometry_ns: 385.656,
+            tile_muladds: 17884.5,
+        },
+        strided_runs: Some(RouteFit {
+            fit: ItemFit {
+                fixed_ns: 565.600,
+                muladds_per_ns: 5.688320,
+                parallel_ns: 0.000,
+                per_width_ns: 50.767,
+                slow: 0.0,
+                slow_per_width_ns: 0.0,
+                gain_margin: 0.3473,
+            },
+            task_ns: 0.000,
+            per_geometry_ns: 65.373,
+            tile_muladds: 0.0,
+        }),
+    },
+    RouteTableRow {
+        class: HostClassKey {
+            vendor: "GenuineIntel",
+            family: 6,
+            model: 183,
+            cpus: 24,
+        },
+        dtype: DType::F64,
+        provenance: FitProvenance {
+            corpus_digest: "7a791baf44a119d2",
+            campaign_commit: "98b470f28ef8fc064d6a00946a290c4111acb016",
+            host:
+                "minisforum-i9-13900hx (shared worker host, powersave, no_turbo=1, widths=1/4/8/32)",
+            cpu_mhz: 2200,
+            nproc: 24,
+        },
+        default_width: 1,
+        fitted_widths: &[1, 4, 8, 32],
+        per_job: RouteFit {
+            fit: ItemFit {
+                fixed_ns: 58.330,
+                muladds_per_ns: 4.391675,
+                parallel_ns: 14.852,
+                per_width_ns: 0.000,
+                slow: 0.0,
+                slow_per_width_ns: 0.0,
+                gain_margin: 0.1791,
+            },
+            task_ns: 2.545,
+            per_geometry_ns: 248.226,
+            tile_muladds: 0.0,
+        },
+        fused: RouteFit {
+            fit: ItemFit {
+                fixed_ns: 118.213,
+                muladds_per_ns: 1.129412,
+                parallel_ns: 13.433,
+                per_width_ns: 0.000,
+                slow: 0.0,
+                slow_per_width_ns: 0.0,
+                gain_margin: 0.2619,
+            },
+            task_ns: 46.195,
+            per_geometry_ns: 437.474,
+            tile_muladds: 28253.9,
+        },
+        strided_runs: Some(RouteFit {
+            fit: ItemFit {
+                fixed_ns: 344.896,
+                muladds_per_ns: 3.839588,
+                parallel_ns: 3175.803,
+                per_width_ns: 272.292,
+                slow: 0.0,
+                slow_per_width_ns: 0.0,
+                gain_margin: 0.5460,
+            },
+            task_ns: 1.098,
+            per_geometry_ns: 100.000,
+            tile_muladds: 0.0,
+        }),
+    },
+];
 
 /// Look up the fitted row for `class` and `dtype` in `table`.
 pub(crate) fn row_in<'a>(
@@ -201,11 +323,14 @@ pub(crate) fn host_row(dtype: DType) -> Option<&'static RouteTableRow> {
 /// Choose a concrete kernel route (`PerJob`, `StridedRuns`, or `Fused`) once
 /// at prepare time from `row` and `summary`.
 ///
-/// When `row` is `None`, keeps the historical per-job behaviour (using
-/// `StridedRuns` only when `legacy_strided_runs` was explicitly opted in and
-/// at least one batched strided run exists).
+/// An explicit `legacy_strided_runs` opt-in with at least one batched strided
+/// run always selects `StridedRuns`, with or without a row.
 ///
-/// When `row` is `Some`, predicts each eligible route's time at
+/// When `row` is `None`, or the effective width
+/// (`expected_width.unwrap_or(row.default_width).max(1)`) is not one of
+/// `row.fitted_widths`, keeps the historical per-job behaviour.
+///
+/// Otherwise predicts each eligible route's time at
 /// `expected_width.unwrap_or(row.default_width).max(1)` and picks the fastest
 /// route. A non-baseline route must beat `PerJob` by more than its
 /// [`ItemFit::gain_margin`] (`predicted * (1 + gain_margin) < per_job_ns`),
@@ -219,14 +344,16 @@ pub(crate) fn select_with_row(
     eligible: RouteEligibility,
     legacy_strided_runs: bool,
 ) -> GroupedExecution {
+    if legacy_strided_runs && eligible.strided_runs {
+        return GroupedExecution::StridedRuns;
+    }
     let Some(row) = row else {
-        return if legacy_strided_runs && eligible.strided_runs {
-            GroupedExecution::StridedRuns
-        } else {
-            GroupedExecution::PerJob
-        };
+        return GroupedExecution::PerJob;
     };
-    let width = expected_width.unwrap_or(row.default_width).max(1);
+    let width = row.effective_width(expected_width);
+    if !row.fitted_widths.contains(&width) {
+        return GroupedExecution::PerJob;
+    }
     let per_job_ns = row
         .per_job
         .predict_ns(summary, total_work, width, is_complex);
