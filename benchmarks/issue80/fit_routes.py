@@ -504,12 +504,23 @@ def main(argv: Sequence[str]) -> int:
                 f"eligible={eligible}"
             )
 
+        fitted_widths = sorted(
+            {
+                width
+                for (_, width), rmap in by_call_width.items()
+                if "per_job" in rmap and len(rmap) >= 2
+            }
+        )
+        if not fitted_widths:
+            fitted_widths = sorted({width for (_, width) in by_call_width})
+        fitted_widths_rust = ", ".join(str(w) for w in fitted_widths)
+
         sr_block = (
             "        strided_runs: None,"
             if sr_fit is None
-            else "        strided_runs: Some(\n"
-            + format_route_fit("", sr_fit, indent="            ").replace("            : ", "            ")
-            + "\n        ),"
+            else "        strided_runs: Some("
+            + format_route_fit("", sr_fit, indent="        ").replace("        : ", "", 1)
+            + "),"
         )
         rust_rows.append(
             "    RouteTableRow {\n"
@@ -528,6 +539,7 @@ def main(argv: Sequence[str]) -> int:
             + f"            nproc: {args.nproc},\n"
             + "        },\n"
             + f"        default_width: {args.default_width},\n"
+            + f"        fitted_widths: &[{fitted_widths_rust}],\n"
             + format_route_fit("per_job", pj_fit)
             + ",\n"
             + format_route_fit("fused", fused_fit)

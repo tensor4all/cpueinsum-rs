@@ -48,7 +48,7 @@ pub(crate) struct FitProvenance {
     pub nproc: usize,
 }
 
-/// Static host-class key matched against [`t4a_cost::CpuClass`].
+/// Static host-class key matched against [`HostCpu`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct HostClassKey {
     pub vendor: &'static str,
@@ -289,6 +289,19 @@ pub(crate) struct RouteTableRow {
     pub strided_runs: Option<RouteFit>,
 }
 
+impl RouteTableRow {
+    /// Effective prepare-time width for `expected_width` on this row.
+    pub(crate) fn effective_width(&self, expected_width: Option<usize>) -> usize {
+        expected_width.unwrap_or(self.default_width).max(1)
+    }
+
+    /// Whether `expected_width` resolves to one of this row's `fitted_widths`.
+    pub(crate) fn routes_width(&self, expected_width: Option<usize>) -> bool {
+        self.fitted_widths
+            .contains(&self.effective_width(expected_width))
+    }
+}
+
 /// Which candidate kernel routes a given plan is eligible to execute.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct RouteEligibility {
@@ -442,7 +455,7 @@ pub(crate) fn row_in<'a>(
         .find(|row| row.dtype == dtype && row.class.matches(class))
 }
 
-/// The fitted row for this host's [`CpuClass`] and `dtype`, if one is shipped.
+/// The fitted row for this host's [`HostCpu`] and `dtype`, if one is shipped.
 pub(crate) fn host_row(dtype: DType) -> Option<&'static RouteTableRow> {
     // Avoid reading `/proc/cpuinfo` when no row is shipped. Detection itself
     // never allocates (see `HostCpu::detect`).
@@ -482,7 +495,7 @@ pub(crate) fn select_with_row(
     let Some(row) = row else {
         return GroupedExecution::PerJob;
     };
-    let width = expected_width.unwrap_or(row.default_width).max(1);
+    let width = row.effective_width(expected_width);
     if !row.fitted_widths.contains(&width) {
         return GroupedExecution::PerJob;
     }

@@ -17,13 +17,15 @@ kernel-route selection.
 - `Auto` (default): decides the kernel route **once at prepare time** from
   `GroupedSummary` and the offline-fitted `t4a-cost` row (`RouteTableRow` in
   `crates/cpueinsum/src/grouped/route_select.rs`) for the host's
-  `t4a_cost::CpuClass` and `DType`, evaluated at
+  `HostCpu` (matching `t4a_cost::CpuClass`) and `DType`, evaluated at
   `GroupedOptions::expected_width` (or the row's `default_width`). A candidate
   route (`Fused` or `StridedRuns`) must be eligible for the plan and beat
   `PerJob` by more than its `ItemFit::gain_margin`. The decision is stored in
-  `GroupedPlan::selected_execution()`; execution never re-decides. With no
-  fitted row for the host class, `Auto` keeps the historical per-job fallback
-  (or batched strided runs when `with_strided_runs(true)` is set).
+  `GroupedPlan::selected_execution()`; execution never re-decides. An explicit
+  `with_strided_runs(true)` opt-in always selects batched strided runs when
+  available; otherwise, with no fitted row for the host class and dtype — or
+  when the effective width is not in `RouteTableRow::fitted_widths` — `Auto`
+  keeps the historical per-job fallback.
 - `PerJob`: forces the per-job route and plans no strided run.
 - `StridedRuns`: forces the batched strided-run route (#78). Refused at
   preparation with `GroupedError::StridedRunsUnavailable` when the batch forms
@@ -148,6 +150,7 @@ pub(crate) const FITTED_ROWS: &[RouteTableRow] = &[
             nproc: 24,
         },
         default_width: 1,
+        fitted_widths: &[1, 4, 8, 32],
         per_job: RouteFit {
             fit: ItemFit {
                 fixed_ns: 52.597,
@@ -208,6 +211,7 @@ pub(crate) const FITTED_ROWS: &[RouteTableRow] = &[
             nproc: 24,
         },
         default_width: 1,
+        fitted_widths: &[1, 4, 8, 32],
         per_job: RouteFit {
             fit: ItemFit {
                 fixed_ns: 58.330,
@@ -267,33 +271,32 @@ and `strided_runs` 9.35× at width 32. These are model-shape outliers (unmodelle
 being wrong by an order of magnitude; per issue scope, no predictor code change
 is mixed into this PR.
 
-### Blockers requiring follow-up code changes before `FITTED_ROWS` can pass CI
+### Activation fixes (`4db97f9c`) and remaining follow-up
 
-Populating `FITTED_ROWS` activates the already-documented blockers in
-`crates/cpueinsum/src/grouped/route_select.rs` and PR #132; per #131 scope, no
-code or test changes beyond the table are made in this PR:
+Populating `FITTED_ROWS` activated two blockers previously documented in PR
+#132; both are fixed in this PR (`4db97f9c` and follow-up polish), leaving
+only the high-width regret follow-up open:
 
-1. **First-call `CpuClass::detect()` allocations break Linux allocation gates:**
-   the first `host_row` call invokes `t4a_cost::CpuClass::detect()` (13
-   allocations via `/proc/cpuinfo`), failing the first allocation-gate test to
-   run in a process: `crates/cpueinsum-blas/tests/alloc_free.rs`
-   (`blas_vendor_steady_state_allocates_no_rust_memory`, `jobs=0` allocates 13
-   vs 0) and `crates/cpueinsum/tests/grouped_prepare_alloc.rs`
-   (`gemm_batch_auto_matches_selected_route_allocations_on_run_capable_batch`,
-   18 vs 5; `one_child_per_distinct_geometry_keeps_allocation_requests_constant`
-   fails instead when it runs first, 26 vs 13).
-2. **`GroupedOptions::with_strided_runs(true)` is ignored once a host row
-   matches:** `select_with_row` only checks `legacy_strided_runs` when
-   `row` is `None`. Failing tests in this run: 4 unit tests in
-   `crates/cpueinsum/src/grouped/tests.rs`, 2 in
-   `crates/cpueinsum/tests/grouped_prepare_alloc.rs`, 7 in
-   `crates/cpueinsum/tests/grouped_strided_runs.rs`, and the doctest at
-   `crates/cpueinsum/src/grouped.rs:1033`.
-3. **High-width (>10%) regret outliers:** `RouteFit::predict_ns` models
-   `per_job` with `tasks = job_count` (no intra-job parallelism), whereas
-   `BatchStrategy::Auto` uses work-weighted lanes inside large jobs. Exclusive
-   `evo2` measurements and a follow-up modelling `per_job` intra-job
-   parallelism are still missing.
+1. **Resolved (`4db97f9c`) — First-call host CPU detection allocations:**
+   `t4a_cost::CpuClass::detect()` previously allocated 13 times while reading
+   `/proc/cpuinfo`, failing the first Linux allocation-gate test in a process
+   (`crates/cpueinsum-blas/tests/alloc_free.rs` and
+   `crates/cpueinsum/tests/grouped_prepare_alloc.rs`). Replaced with
+   `HostCpu::detect()`, which streams `/proc/cpuinfo` through a fixed stack
+   buffer and stores the vendor string inline with zero heap allocations
+   (verified by `host_cpu_detection_does_not_allocate`).
+2. **Resolved (`4db97f9c`) — `GroupedOptions::with_strided_runs(true)` and
+   unfitted-width routing:** `select_with_row` now honours an explicit
+   `with_strided_runs(true)` opt-in before consulting a fitted row, and
+   `RouteTableRow::fitted_widths` restricts fitted-row routing to the widths
+   the row was actually fitted at (`&[1, 4, 8, 32]` for `minisforum`),
+   keeping legacy behaviour (and dropping `fused_batch` in
+   `prepare_jobs_with`) at any other width.
+3. **Open follow-up — High-width (>10%) regret outliers:**
+   `RouteFit::predict_ns` models `per_job` with `tasks = job_count` (no
+   intra-job parallelism), whereas `BatchStrategy::Auto` uses work-weighted
+   lanes inside large jobs. Exclusive `evo2` measurements and a follow-up
+   modelling `per_job` intra-job parallelism remain open.
 
 ## >10% regret list (Auto vs. best fixed route)
 

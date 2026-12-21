@@ -1390,6 +1390,30 @@ fn select_with_row_honours_strided_opt_in_and_fitted_widths() {
     // Width the row was not fitted at: legacy behaviour.
     assert_eq!(select(Some(&sr_row), Some(2), both, false), PerJob);
     assert_eq!(select(Some(&sr_row), Some(2), both, true), StridedRuns);
+    assert!(sr_row.routes_width(None));
+    assert!(sr_row.routes_width(Some(1)));
+    assert!(sr_row.routes_width(Some(16)));
+    assert!(!sr_row.routes_width(Some(2)));
+
+    // `prepare_jobs_with` drops `fused_batch` when the effective width is not
+    // in the host row's `fitted_widths` (matching `select_with_row`'s fallback).
+    let jobs = route_fixture_jobs();
+    let unfitted = GroupedPlan::<f64>::prepare_jobs_with(
+        &jobs,
+        GroupedOptions::default().with_expected_width(UNROUTED_WIDTH),
+    )
+    .unwrap();
+    assert!(unfitted.fused_batch.is_none());
+    if let Some(row) = route_select::host_row(DType::F64) {
+        if let Some(&w) = row.fitted_widths.first() {
+            let fitted = GroupedPlan::<f64>::prepare_jobs_with(
+                &jobs,
+                GroupedOptions::default().with_expected_width(w),
+            )
+            .unwrap();
+            assert!(fitted.fused_batch.is_some());
+        }
+    }
 }
 
 #[test]
