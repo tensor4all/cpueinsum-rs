@@ -11,9 +11,19 @@
 //!
 //! With no fitted row for the host class and dtype, `Auto` keeps the historical
 //! per-job behaviour (or batched strided runs when opted in via
-//! [`GroupedOptions::with_strided_runs`]).
+//! [`GroupedOptions::with_strided_runs`]). The same legacy behaviour applies
+//! when a row exists but the prepare-time width is not one of the row's
+//! [`RouteTableRow::fitted_widths`], and an explicit
+//! [`GroupedOptions::with_strided_runs`] opt-in always wins over a row.
+//!
+//! The host class is read by [`HostCpu::detect`], which streams
+//! `/proc/cpuinfo` through a fixed stack buffer and never allocates, so
+//! grouped-plan preparation stays inside its allocation budget even on the
+//! first call.
 
-use t4a_cost::{CpuClass, ItemFit};
+use std::sync::OnceLock;
+
+use t4a_cost::ItemFit;
 use tcontract::api::DType;
 
 use super::{GroupedExecution, GroupedSummary};
@@ -48,11 +58,149 @@ pub(crate) struct HostClassKey {
 }
 
 impl HostClassKey {
-    pub(crate) fn matches(&self, class: &CpuClass) -> bool {
-        class.vendor == self.vendor
+    pub(crate) fn matches(&self, class: &HostCpu) -> bool {
+        class.vendor() == self.vendor.as_bytes()
             && class.family == self.family
             && class.model == self.model
             && class.cpus == self.cpus
+    }
+}
+
+/// Capacity of [`HostCpu`]'s inline vendor string (x86 vendor ids are 12 bytes).
+const VENDOR_CAP: usize = 32;
+
+/// This host's CPU class (same fields and parsing rules as
+/// [`t4a_cost::CpuClass`]: the first CPU's `vendor_id`, `cpu family` and
+/// `model`, and the number of `processor` entries), stored inline so that
+/// detection never touches the heap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HostCpu {
+    vendor: [u8; VENDOR_CAP],
+    vendor_len: usize,
+    pub family: u32,
+    pub model: u32,
+    pub cpus: usize,
+}
+
+impl HostCpu {
+    /// Vendor id bytes.
+    pub(crate) fn vendor(&self) -> &[u8] {
+        &self.vendor[..self.vendor_len]
+    }
+
+    /// This host's class, read once per process without allocating; `None`
+    /// off Linux or when `/proc/cpuinfo` cannot be read or parsed.
+    pub(crate) fn detect() -> Option<&'static HostCpu> {
+        static CLASS: OnceLock<Option<HostCpu>> = OnceLock::new();
+        CLASS.get_or_init(read_host_cpu).as_ref()
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn read_host_cpu() -> Option<HostCpu> {
+    // `File::open` converts a short path on the stack; reads go into a fixed
+    // stack buffer. Nothing here allocates.
+    let file = std::fs::File::open("/proc/cpuinfo").ok()?;
+    parse_cpuinfo_stream::<_, 4096>(file)
+}
+
+/// Uncached [`HostCpu::detect`] reader, for allocation tests.
+#[cfg(test)]
+pub(crate) fn read_host_cpu_for_test() -> Option<HostCpu> {
+    read_host_cpu()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_host_cpu() -> Option<HostCpu> {
+    None
+}
+
+/// Incremental `/proc/cpuinfo` parser state.
+#[derive(Default)]
+struct CpuinfoParser {
+    vendor: Option<([u8; VENDOR_CAP], usize)>,
+    vendor_seen: bool,
+    family: Option<Option<u32>>,
+    model: Option<Option<u32>>,
+    cpus: usize,
+}
+
+impl CpuinfoParser {
+    fn line(&mut self, line: &[u8]) {
+        let Some(colon) = line.iter().position(|&b| b == b':') else {
+            return;
+        };
+        let key = line[..colon].trim_ascii();
+        let value = line[colon + 1..].trim_ascii();
+        let parse_u32 = |v: &[u8]| std::str::from_utf8(v).ok()?.parse::<u32>().ok();
+        match key {
+            b"processor" => self.cpus += 1,
+            b"vendor_id" if !self.vendor_seen => {
+                self.vendor_seen = true;
+                if value.len() <= VENDOR_CAP {
+                    let mut buf = [0u8; VENDOR_CAP];
+                    buf[..value.len()].copy_from_slice(value);
+                    self.vendor = Some((buf, value.len()));
+                }
+            }
+            b"cpu family" if self.family.is_none() => self.family = Some(parse_u32(value)),
+            b"model" if self.model.is_none() => self.model = Some(parse_u32(value)),
+            _ => {}
+        }
+    }
+
+    fn finish(self) -> Option<HostCpu> {
+        let (vendor, vendor_len) = self.vendor?;
+        Some(HostCpu {
+            vendor,
+            vendor_len,
+            family: self.family??,
+            model: self.model??,
+            cpus: self.cpus,
+        })
+    }
+}
+
+/// Parse `/proc/cpuinfo` text from `reader` line by line through an `N`-byte
+/// stack buffer. A line longer than `N` bytes (for example a very long `flags`
+/// line) is skipped; it never carries one of the keys read here.
+pub(crate) fn parse_cpuinfo_stream<R: std::io::Read, const N: usize>(
+    mut reader: R,
+) -> Option<HostCpu> {
+    let mut buf = [0u8; N];
+    let mut parser = CpuinfoParser::default();
+    let mut filled = 0usize;
+    let mut skipping = false;
+    loop {
+        let read = match reader.read(&mut buf[filled..]) {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        };
+        let eof = read == 0;
+        filled += read;
+        let mut start = 0usize;
+        while let Some(pos) = buf[start..filled].iter().position(|&b| b == b'\n') {
+            if !skipping {
+                parser.line(&buf[start..start + pos]);
+            }
+            skipping = false;
+            start += pos + 1;
+        }
+        if eof {
+            if !skipping && start < filled {
+                parser.line(&buf[start..filled]);
+            }
+            return parser.finish();
+        }
+        if start == 0 && filled == N {
+            // Overlong line: drop what we have and skip to the next newline.
+            skipping = true;
+            filled = 0;
+        } else {
+            buf.copy_within(start..filled, 0);
+            filled -= start;
+        }
     }
 }
 
@@ -130,6 +278,9 @@ pub(crate) struct RouteTableRow {
     /// Width assumed when the caller does not specify
     /// [`super::GroupedOptions::with_expected_width`].
     pub default_width: usize,
+    /// Widths the row was actually fitted (and routed) at. At any other
+    /// prepare-time width the selector keeps the legacy behaviour.
+    pub fitted_widths: &'static [usize],
     /// Fitted cost model for the per-job route (baseline).
     pub per_job: RouteFit,
     /// Fitted cost model for the fused route.
@@ -173,6 +324,7 @@ pub(crate) const FITTED_ROWS: &[RouteTableRow] = &[
             nproc: 24,
         },
         default_width: 1,
+        fitted_widths: &[1, 4, 8, 32],
         per_job: RouteFit {
             fit: ItemFit {
                 fixed_ns: 52.597,
@@ -233,6 +385,7 @@ pub(crate) const FITTED_ROWS: &[RouteTableRow] = &[
             nproc: 24,
         },
         default_width: 1,
+        fitted_widths: &[1, 4, 8, 32],
         per_job: RouteFit {
             fit: ItemFit {
                 fixed_ns: 58.330,
@@ -281,7 +434,7 @@ pub(crate) const FITTED_ROWS: &[RouteTableRow] = &[
 /// Look up the fitted row for `class` and `dtype` in `table`.
 pub(crate) fn row_in<'a>(
     table: &'a [RouteTableRow],
-    class: &CpuClass,
+    class: &HostCpu,
     dtype: DType,
 ) -> Option<&'a RouteTableRow> {
     table
@@ -291,22 +444,25 @@ pub(crate) fn row_in<'a>(
 
 /// The fitted row for this host's [`CpuClass`] and `dtype`, if one is shipped.
 pub(crate) fn host_row(dtype: DType) -> Option<&'static RouteTableRow> {
-    // Avoid reading `/proc/cpuinfo` when no row is shipped (keeps preparation
-    // allocation-free on hosts without fitted rows).
+    // Avoid reading `/proc/cpuinfo` when no row is shipped. Detection itself
+    // never allocates (see `HostCpu::detect`).
     if FITTED_ROWS.is_empty() {
         return None;
     }
-    CpuClass::detect().and_then(|class| row_in(FITTED_ROWS, class, dtype))
+    HostCpu::detect().and_then(|class| row_in(FITTED_ROWS, class, dtype))
 }
 
 /// Choose a concrete kernel route (`PerJob`, `StridedRuns`, or `Fused`) once
 /// at prepare time from `row` and `summary`.
 ///
-/// When `row` is `None`, keeps the historical per-job behaviour (using
-/// `StridedRuns` only when `legacy_strided_runs` was explicitly opted in and
-/// at least one batched strided run exists).
+/// An explicit `legacy_strided_runs` opt-in with at least one batched strided
+/// run always selects `StridedRuns`, with or without a row.
 ///
-/// When `row` is `Some`, predicts each eligible route's time at
+/// When `row` is `None`, or the effective width
+/// (`expected_width.unwrap_or(row.default_width).max(1)`) is not one of
+/// `row.fitted_widths`, keeps the historical per-job behaviour.
+///
+/// Otherwise predicts each eligible route's time at
 /// `expected_width.unwrap_or(row.default_width).max(1)` and picks the fastest
 /// route. A non-baseline route must beat `PerJob` by more than its
 /// [`ItemFit::gain_margin`] (`predicted * (1 + gain_margin) < per_job_ns`),
@@ -320,14 +476,16 @@ pub(crate) fn select_with_row(
     eligible: RouteEligibility,
     legacy_strided_runs: bool,
 ) -> GroupedExecution {
+    if legacy_strided_runs && eligible.strided_runs {
+        return GroupedExecution::StridedRuns;
+    }
     let Some(row) = row else {
-        return if legacy_strided_runs && eligible.strided_runs {
-            GroupedExecution::StridedRuns
-        } else {
-            GroupedExecution::PerJob
-        };
+        return GroupedExecution::PerJob;
     };
     let width = expected_width.unwrap_or(row.default_width).max(1);
+    if !row.fitted_widths.contains(&width) {
+        return GroupedExecution::PerJob;
+    }
     let per_job_ns = row
         .per_job
         .predict_ns(summary, total_work, width, is_complex);

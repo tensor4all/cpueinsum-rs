@@ -551,10 +551,20 @@ fn route_fixture_jobs() -> [GroupedGemmJob; 6] {
     ]
 }
 
+/// A prepare-time width no shipped fitted row is routed at, so plain `Auto`
+/// keeps the legacy per-job route on every host.
+const UNROUTED_WIDTH: usize = 2;
+
 /// Every route a caller can ask for, by name.
 fn route_options() -> [(&'static str, GroupedOptions); 5] {
+    assert!(route_select::FITTED_ROWS
+        .iter()
+        .all(|row| !row.fitted_widths.contains(&UNROUTED_WIDTH)));
     [
-        ("auto", GroupedOptions::default()),
+        (
+            "auto",
+            GroupedOptions::default().with_expected_width(UNROUTED_WIDTH),
+        ),
         ("auto+runs", runs_on()),
         (
             "per-job",
@@ -1227,7 +1237,7 @@ fn synthetic_route_row(
             vendor: "TestVendor",
             family: 6,
             model: 99,
-            cpus: 16,
+            cpus: 2,
         },
         dtype: DType::F64,
         provenance: route_select::FitProvenance {
@@ -1238,6 +1248,7 @@ fn synthetic_route_row(
             nproc: 16,
         },
         default_width: 1,
+        fitted_widths: &[1, 16],
         per_job: route_select::RouteFit {
             fit: ItemFit {
                 fixed_ns: 200.0,
@@ -1270,23 +1281,115 @@ fn synthetic_route_row(
     }
 }
 
+/// Two-CPU `/proc/cpuinfo` text matching the synthetic row's class.
+const TEST_CPUINFO: &str = "processor\t: 0\nvendor_id\t: TestVendor\ncpu family\t: 6\n\
+model\t\t: 99\nmodel name\t: Test CPU\nflags\t\t: fpu vme de pse tsc msr pae mce cx8\n\n\
+processor\t: 1\nvendor_id\t: TestVendor\ncpu family\t: 6\nmodel\t\t: 99\n";
+
+fn parse_cpuinfo(text: &str) -> Option<route_select::HostCpu> {
+    route_select::parse_cpuinfo_stream::<_, 4096>(text.as_bytes())
+}
+
+#[test]
+fn cpuinfo_stream_parses_vendor_family_model_and_cpu_count() {
+    let class = parse_cpuinfo(TEST_CPUINFO).unwrap();
+    assert_eq!(class.vendor(), b"TestVendor");
+    assert_eq!((class.family, class.model, class.cpus), (6, 99, 2));
+    // A 32-byte buffer forces carry-over between reads and skips the
+    // overlong `flags` line; the result is identical.
+    assert_eq!(
+        route_select::parse_cpuinfo_stream::<_, 32>(TEST_CPUINFO.as_bytes()),
+        Some(class)
+    );
+    // No trailing newline on the last line.
+    assert_eq!(
+        parse_cpuinfo(TEST_CPUINFO.trim_end()).map(|c| c.model),
+        Some(99)
+    );
+    assert_eq!(parse_cpuinfo("processor : 0\n"), None);
+    assert_eq!(
+        parse_cpuinfo("vendor_id : V\ncpu family : x\nmodel : 1\n"),
+        None
+    );
+}
+
+#[test]
+fn host_cpu_detection_does_not_allocate() {
+    // `HostCpu::detect` caches in a `OnceLock`; measure the uncached reader.
+    let ((), calls, bytes) = counting_alloc::measure(|| {
+        let _ = route_select::read_host_cpu_for_test();
+    });
+    assert_eq!((calls, bytes), (0, 0));
+}
+
 #[test]
 fn host_row_lookup_matches_cpu_class_and_dtype() {
     let row = synthetic_route_row(10.0, 10.0, 1_000.0, 0.05, None);
     let table = [row];
-    let exact = t4a_cost::CpuClass {
-        vendor: "TestVendor".into(),
-        family: 6,
-        model: 99,
-        cpus: 16,
-    };
-    let wrong_cpus = t4a_cost::CpuClass {
-        cpus: 32,
-        ..exact.clone()
-    };
+    let exact = parse_cpuinfo(TEST_CPUINFO).unwrap();
+    let wrong_cpus =
+        parse_cpuinfo(&TEST_CPUINFO.replace("processor\t: 1", "processor\t: 1\nprocessor\t: 2"))
+            .unwrap();
+    assert_eq!(wrong_cpus.cpus, 3);
     assert_eq!(route_select::row_in(&table, &exact, DType::F64), Some(&row));
     assert_eq!(route_select::row_in(&table, &exact, DType::C64), None);
     assert_eq!(route_select::row_in(&table, &wrong_cpus, DType::F64), None);
+}
+
+#[test]
+fn select_with_row_honours_strided_opt_in_and_fitted_widths() {
+    use route_select::{select_with_row, RouteEligibility};
+    // Two 2x2x2 jobs (8 multiply-adds each), one geometry, one strided run.
+    let summary = GroupedSummary {
+        job_count: 2,
+        distinct_geometries: 1,
+        job_work: vec![8, 8],
+        largest_job_work_share: 0.5,
+        run_coverage: 1.0,
+    };
+    let sr_fit = route_select::RouteFit {
+        fit: t4a_cost::ItemFit {
+            fixed_ns: 10.0,
+            muladds_per_ns: 100.0,
+            parallel_ns: 10.0,
+            per_width_ns: 1.0,
+            slow: 0.0,
+            slow_per_width_ns: 0.0,
+            gain_margin: 0.05,
+        },
+        task_ns: 1.0,
+        per_geometry_ns: 1.0,
+        tile_muladds: 0.0,
+    };
+    let per_job_row = synthetic_route_row(10.0, 10.0, 5_000.0, 10.0, None);
+    let sr_row = synthetic_route_row(10.0, 10.0, 5_000.0, 10.0, Some(sr_fit));
+    let both = RouteEligibility {
+        fused: true,
+        strided_runs: true,
+    };
+    let no_runs = RouteEligibility {
+        fused: true,
+        strided_runs: false,
+    };
+    let select = |row, width, eligible, legacy| {
+        select_with_row(row, &summary, 16, false, width, eligible, legacy)
+    };
+    use GroupedExecution::{PerJob, StridedRuns};
+    // No row: legacy behaviour.
+    assert_eq!(select(None, Some(1), both, false), PerJob);
+    assert_eq!(select(None, Some(1), both, true), StridedRuns);
+    assert_eq!(select(None, Some(1), no_runs, true), PerJob);
+    // An explicit strided-runs opt-in wins over a row that predicts PerJob.
+    assert_eq!(select(Some(&per_job_row), Some(1), both, false), PerJob);
+    assert_eq!(select(Some(&per_job_row), Some(1), both, true), StridedRuns);
+    assert_eq!(select(Some(&per_job_row), Some(1), no_runs, true), PerJob);
+    // Fitted width (1, 16, or the default 1): the row routes.
+    assert_eq!(select(Some(&sr_row), Some(1), both, false), StridedRuns);
+    assert_eq!(select(Some(&sr_row), Some(16), both, false), StridedRuns);
+    assert_eq!(select(Some(&sr_row), None, both, false), StridedRuns);
+    // Width the row was not fitted at: legacy behaviour.
+    assert_eq!(select(Some(&sr_row), Some(2), both, false), PerJob);
+    assert_eq!(select(Some(&sr_row), Some(2), both, true), StridedRuns);
 }
 
 #[test]
