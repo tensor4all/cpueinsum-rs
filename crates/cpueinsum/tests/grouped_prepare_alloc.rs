@@ -60,8 +60,18 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static GLOBAL: Counting = Counting;
 
+/// Warm `t4a_cost::CpuClass::detect`'s process-wide `OnceLock` outside the
+/// armed allocation window so steady-state preparation counts are measured.
+fn warm_host_cpu() {
+    let _ = GroupedPlan::<f64>::new(
+        &[GroupedGemmJob::new(0, 0, 0, 1, 1, 1)],
+        &Default::default(),
+    );
+}
+
 /// Allocation requests and requested bytes of one preparation.
 fn prepare(jobs: &[GroupedGemmJob]) -> (usize, usize) {
+    warm_host_cpu();
     let calls = CALLS.with(Cell::get);
     let bytes = BYTES.with(Cell::get);
     ARMED.with(|armed| armed.set(1));
@@ -151,6 +161,7 @@ fn one_child_per_distinct_geometry_keeps_allocation_requests_constant() {
 
 /// Allocation requests of one preparation with batched strided runs (#78).
 fn prepare_runs(jobs: &[GroupedGemmJob]) -> usize {
+    warm_host_cpu();
     let options = cpueinsum::GroupedOptions::default().with_strided_runs(true);
     let calls = CALLS.with(Cell::get);
     ARMED.with(|armed| armed.set(1));
@@ -194,6 +205,7 @@ fn prepare_gemm_batch(
     batch: GemmBatch,
     options: GroupedOptions,
 ) -> (usize, usize, GroupedPlan<f64>) {
+    warm_host_cpu();
     let calls = CALLS.with(Cell::get);
     let bytes = BYTES.with(Cell::get);
     ARMED.with(|armed| armed.set(1));

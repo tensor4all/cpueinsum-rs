@@ -17,7 +17,7 @@ kernel-route selection.
 - `Auto` (default): decides the kernel route **once at prepare time** from
   `GroupedSummary` and the offline-fitted `t4a-cost` row (`RouteTableRow` in
   `crates/cpueinsum/src/grouped/route_select.rs`) for the host's
-  `HostCpu` (matching `t4a_cost::CpuClass`) and `DType`, evaluated at
+  `t4a_cost::CpuClass` and `DType`, evaluated at
   `GroupedOptions::expected_width` (or the row's `default_width`). A candidate
   route (`Fused` or `StridedRuns`) must be eligible for the plan and beat
   `PerJob` by more than its `ItemFit::gain_margin`. The decision is stored in
@@ -271,22 +271,27 @@ and `strided_runs` 9.35× at width 32. These are model-shape outliers (unmodelle
 being wrong by an order of magnitude; per issue scope, no predictor code change
 is mixed into this PR.
 
-### Activation fixes (`4db97f9c`) and remaining follow-up
+### Activation fixes and remaining follow-up
 
 Populating `FITTED_ROWS` activated two blockers previously documented in PR
-#132; both are fixed in this PR (`4db97f9c` and follow-up polish), leaving
-only the high-width regret follow-up open:
+#132; both are resolved with minimal changes while keeping
+`t4a_cost::CpuClass::detect()` (the earlier custom `HostCpu` replacement in
+`4db97f9c` was reverted to stay within #131's scope), leaving only the
+high-width regret follow-up open:
 
-1. **Resolved (`4db97f9c`) — First-call host CPU detection allocations:**
-   `t4a_cost::CpuClass::detect()` previously allocated 13 times while reading
-   `/proc/cpuinfo`, failing the first Linux allocation-gate test in a process
+1. **Resolved — First-call host CPU detection allocations:**
+   `t4a_cost::CpuClass::detect()` allocates on its first call while populating
+   its process-wide `OnceLock`, which previously ran inside empty/non-Auto
+   plans and inside the armed allocation gates
    (`crates/cpueinsum-blas/tests/alloc_free.rs` and
-   `crates/cpueinsum/tests/grouped_prepare_alloc.rs`). Replaced with
-   `HostCpu::detect()`, which streams `/proc/cpuinfo` through a fixed stack
-   buffer and stores the vendor string inline with zero heap allocations
-   (verified by `host_cpu_detection_does_not_allocate`).
-2. **Resolved (`4db97f9c`) — `GroupedOptions::with_strided_runs(true)` and
-   unfitted-width routing:** `select_with_row` now honours an explicit
+   `crates/cpueinsum/tests/grouped_prepare_alloc.rs`). `prepare_jobs_with` and
+   `with_children` now skip `route_select::host_row` for empty or non-`Auto`
+   plans, and both allocation-gate tests warm `CpuClass::detect()` before
+   arming their counters. Making `CpuClass::detect()` itself allocation-free
+   remains a separate follow-up in `t4a-cost` rather than a custom detector in
+   this PR.
+2. **Resolved — `GroupedOptions::with_strided_runs(true)` and
+   unfitted-width routing:** `select_with_row` honours an explicit
    `with_strided_runs(true)` opt-in before consulting a fitted row, and
    `RouteTableRow::fitted_widths` restricts fitted-row routing to the widths
    the row was actually fitted at (`&[1, 4, 8, 32]` for `minisforum`),

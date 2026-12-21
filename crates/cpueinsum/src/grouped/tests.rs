@@ -1237,7 +1237,7 @@ fn synthetic_route_row(
             vendor: "TestVendor",
             family: 6,
             model: 99,
-            cpus: 2,
+            cpus: 16,
         },
         dtype: DType::F64,
         provenance: route_select::FitProvenance {
@@ -1281,56 +1281,20 @@ fn synthetic_route_row(
     }
 }
 
-/// Two-CPU `/proc/cpuinfo` text matching the synthetic row's class.
-const TEST_CPUINFO: &str = "processor\t: 0\nvendor_id\t: TestVendor\ncpu family\t: 6\n\
-model\t\t: 99\nmodel name\t: Test CPU\nflags\t\t: fpu vme de pse tsc msr pae mce cx8\n\n\
-processor\t: 1\nvendor_id\t: TestVendor\ncpu family\t: 6\nmodel\t\t: 99\n";
-
-fn parse_cpuinfo(text: &str) -> Option<route_select::HostCpu> {
-    route_select::parse_cpuinfo_stream::<_, 4096>(text.as_bytes())
-}
-
-#[test]
-fn cpuinfo_stream_parses_vendor_family_model_and_cpu_count() {
-    let class = parse_cpuinfo(TEST_CPUINFO).unwrap();
-    assert_eq!(class.vendor(), b"TestVendor");
-    assert_eq!((class.family, class.model, class.cpus), (6, 99, 2));
-    // A 32-byte buffer forces carry-over between reads and skips the
-    // overlong `flags` line; the result is identical.
-    assert_eq!(
-        route_select::parse_cpuinfo_stream::<_, 32>(TEST_CPUINFO.as_bytes()),
-        Some(class)
-    );
-    // No trailing newline on the last line.
-    assert_eq!(
-        parse_cpuinfo(TEST_CPUINFO.trim_end()).map(|c| c.model),
-        Some(99)
-    );
-    assert_eq!(parse_cpuinfo("processor : 0\n"), None);
-    assert_eq!(
-        parse_cpuinfo("vendor_id : V\ncpu family : x\nmodel : 1\n"),
-        None
-    );
-}
-
-#[test]
-fn host_cpu_detection_does_not_allocate() {
-    // `HostCpu::detect` caches in a `OnceLock`; measure the uncached reader.
-    let ((), calls, bytes) = counting_alloc::measure(|| {
-        let _ = route_select::read_host_cpu_for_test();
-    });
-    assert_eq!((calls, bytes), (0, 0));
-}
-
 #[test]
 fn host_row_lookup_matches_cpu_class_and_dtype() {
     let row = synthetic_route_row(10.0, 10.0, 1_000.0, 0.05, None);
     let table = [row];
-    let exact = parse_cpuinfo(TEST_CPUINFO).unwrap();
-    let wrong_cpus =
-        parse_cpuinfo(&TEST_CPUINFO.replace("processor\t: 1", "processor\t: 1\nprocessor\t: 2"))
-            .unwrap();
-    assert_eq!(wrong_cpus.cpus, 3);
+    let exact = t4a_cost::CpuClass {
+        vendor: "TestVendor".into(),
+        family: 6,
+        model: 99,
+        cpus: 16,
+    };
+    let wrong_cpus = t4a_cost::CpuClass {
+        cpus: 32,
+        ..exact.clone()
+    };
     assert_eq!(route_select::row_in(&table, &exact, DType::F64), Some(&row));
     assert_eq!(route_select::row_in(&table, &exact, DType::C64), None);
     assert_eq!(route_select::row_in(&table, &wrong_cpus, DType::F64), None);
@@ -1395,25 +1359,42 @@ fn select_with_row_honours_strided_opt_in_and_fitted_widths() {
     assert!(sr_row.routes_width(Some(16)));
     assert!(!sr_row.routes_width(Some(2)));
 
-    // `prepare_jobs_with` drops `fused_batch` when the effective width is not
-    // in the host row's `fitted_widths` (matching `select_with_row`'s fallback).
+    // `prepare_jobs_with_row` drops `fused_batch` when the effective width is
+    // not in the row's `fitted_widths` and keeps it at every fitted width
+    // (tested unconditionally with a fixed synthetic row regardless of host).
     let jobs = route_fixture_jobs();
-    let unfitted = GroupedPlan::<f64>::prepare_jobs_with(
+    let unfitted = GroupedPlan::<f64>::prepare_jobs_with_row(
         &jobs,
         GroupedOptions::default().with_expected_width(UNROUTED_WIDTH),
+        Some(&sr_row),
     )
     .unwrap();
     assert!(unfitted.fused_batch.is_none());
-    if let Some(row) = route_select::host_row(DType::F64) {
-        if let Some(&w) = row.fitted_widths.first() {
-            let fitted = GroupedPlan::<f64>::prepare_jobs_with(
-                &jobs,
-                GroupedOptions::default().with_expected_width(w),
-            )
-            .unwrap();
-            assert!(fitted.fused_batch.is_some());
-        }
+
+    for opts in [
+        GroupedOptions::default(),
+        GroupedOptions::default().with_expected_width(1),
+        GroupedOptions::default().with_expected_width(16),
+    ] {
+        let fitted = GroupedPlan::<f64>::prepare_jobs_with_row(&jobs, opts, Some(&sr_row)).unwrap();
+        assert!(fitted.fused_batch.is_some());
     }
+
+    let no_row = GroupedPlan::<f64>::prepare_jobs_with_row(
+        &jobs,
+        GroupedOptions::default().with_expected_width(1),
+        None,
+    )
+    .unwrap();
+    assert!(no_row.fused_batch.is_none());
+
+    let forced_fused = GroupedPlan::<f64>::prepare_jobs_with_row(
+        &jobs,
+        GroupedOptions::default().with_execution(GroupedExecution::Fused),
+        None,
+    )
+    .unwrap();
+    assert!(forced_fused.fused_batch.is_some());
 }
 
 #[test]

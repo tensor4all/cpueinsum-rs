@@ -461,6 +461,20 @@ def main(argv: Sequence[str]) -> int:
             )
             continue
 
+        fitted_widths = sorted(
+            {
+                width
+                for (_, width), rmap in by_call_width.items()
+                if "per_job" in rmap and len(rmap) >= 2
+            }
+        )
+        if not fitted_widths:
+            print(
+                f"# skipping {dtype}: no width has both per_job and another route",
+                file=sys.stderr,
+            )
+            continue
+
         pj_fit = _fit_route_params(per_job_samples, is_fused=False)
         fused_fit = _fit_route_params(fused_samples, is_fused=True)
         sr_fit = _fit_route_params(strided_samples, is_fused=False) if strided_samples else None
@@ -504,15 +518,6 @@ def main(argv: Sequence[str]) -> int:
                 f"eligible={eligible}"
             )
 
-        fitted_widths = sorted(
-            {
-                width
-                for (_, width), rmap in by_call_width.items()
-                if "per_job" in rmap and len(rmap) >= 2
-            }
-        )
-        if not fitted_widths:
-            fitted_widths = sorted({width for (_, width) in by_call_width})
         fitted_widths_rust = ", ".join(str(w) for w in fitted_widths)
 
         sr_block = (

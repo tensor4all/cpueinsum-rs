@@ -1108,6 +1108,19 @@ impl<T: Scalar> GroupedPlan<T> {
         jobs: &[GroupedGemmJob],
         options: GroupedOptions,
     ) -> Result<PreparedGroupedJobs> {
+        let row = if options.execution == GroupedExecution::Auto && !jobs.is_empty() {
+            route_select::host_row(T::STORAGE)
+        } else {
+            None
+        };
+        Self::prepare_jobs_with_row(jobs, options, row)
+    }
+
+    fn prepare_jobs_with_row(
+        jobs: &[GroupedGemmJob],
+        options: GroupedOptions,
+        row: Option<&RouteTableRow>,
+    ) -> Result<PreparedGroupedJobs> {
         let mut prepared = Vec::with_capacity(jobs.len());
         let mut required_lhs = 0;
         let mut required_rhs = 0;
@@ -1259,8 +1272,7 @@ impl<T: Scalar> GroupedPlan<T> {
         };
         let keep_batch = options.execution == GroupedExecution::Fused
             || (options.execution == GroupedExecution::Auto
-                && route_select::host_row(T::STORAGE)
-                    .is_some_and(|row| row.routes_width(options.expected_width())));
+                && row.is_some_and(|row| row.routes_width(options.expected_width())));
         let fused_batch = if options.execution == GroupedExecution::Fused {
             Some(batch.ok_or_else(|| fused_unavailable("invalid GEMM descriptor"))?)
         } else if keep_batch {
@@ -1682,14 +1694,14 @@ impl<T: Scalar> GroupedPlan<T> {
     where
         F: FnMut(&ChildKey) -> tcontract::Result<Arc<Plan<T>>>,
     {
-        Self::with_children_and_row(
-            prepared,
-            ops,
-            config,
-            verify,
-            route_select::host_row(T::STORAGE),
-            child,
-        )
+        let row = if prepared.options.execution == GroupedExecution::Auto
+            && prepared.summary.job_count > 0
+        {
+            route_select::host_row(T::STORAGE)
+        } else {
+            None
+        };
+        Self::with_children_and_row(prepared, ops, config, verify, row, child)
     }
 
     /// Resolve the kernel route once at prepare time using `row` when
