@@ -146,14 +146,35 @@ pub(crate) struct RouteEligibility {
 }
 
 /// Checked-in offline-fitted route rows, one per `(CpuClass, DType)` with
-/// accepted A/A-gated `cpueinsum-benchmark#18` corpus timings.
+/// accepted corpus timings.
 ///
-/// Currently empty: neither the M4 Max nor the Xeon 9242 campaign leg passed
-/// its A/A gate (`cpueinsum-benchmark#24`), and the evo2 measurement for #128
-/// is still pending, so no host has accepted corpus timings yet. Regenerate
-/// rows with `benchmarks/issue80/fit_routes.py` once an exclusive-host run
-/// passes the gate; `docs/worklogs/grouped-auto-route.md` records the missing
-/// `(CpuClass, DType)` rows and the required provenance.
+/// Currently empty: `minisforum` (`GenuineIntel`, family 6, model 183, 24
+/// logical CPUs, shared worker host, `powersave`, `no_turbo=1`, nominal 2200
+/// MHz, widths 1/4/8/24) has been measured and fitted for `DType::F64` and
+/// `DType::C64` (see `docs/worklogs/grouped-auto-route.md` for the generated
+/// `RouteTableRow` entries and >10% regret tables). Those rows are recorded in
+/// the worklog only and do not yet meet the A/A-gated, exclusive-host,
+/// `performance`-governor bar in `docs/worklogs/grouped-auto-route.md`, while
+/// exclusive `evo2` timings remain pending. Activating any non-empty row in
+/// `FITTED_ROWS` also currently requires code changes beyond this table:
+///
+/// 1. On Linux, the first `host_row` call triggers `CpuClass::detect()`
+///    (`std::fs::read_to_string("/proc/cpuinfo")`, 13 allocations), breaking
+///    the first-call / empty-group allocation gates in
+///    `crates/cpueinsum/tests/grouped_prepare_alloc.rs` and
+///    `crates/cpueinsum-blas/tests/alloc_free.rs`.
+/// 2. When a row matches the host, `select_with_row` ignores
+///    `legacy_strided_runs`, breaking 13 existing tests/doctests that call
+///    `GroupedOptions::default().with_strided_runs(true)` and expect batched
+///    strided runs to be planned (12 asserting `strided_runs()` counts or
+///    entries, one of which also asserts `selected_execution() ==
+///    GroupedExecution::StridedRuns`, and 1 asserting the batched-run child
+///    and item layout).
+/// 3. High-width (>10%) regret outliers (up to 4620.8% on `f64` at width 24)
+///    stem from `RouteFit::predict_ns` not modelling `per_job` intra-job lane
+///    parallelism and full-width fused barrier variance on a shared host.
+///
+/// See `docs/worklogs/grouped-auto-route.md` for details and follow-up items.
 pub(crate) const FITTED_ROWS: &[RouteTableRow] = &[];
 
 /// Look up the fitted row for `class` and `dtype` in `table`.
