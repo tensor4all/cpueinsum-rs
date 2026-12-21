@@ -148,34 +148,135 @@ pub(crate) struct RouteEligibility {
 /// Checked-in offline-fitted route rows, one per `(CpuClass, DType)` with
 /// accepted corpus timings.
 ///
-/// Currently empty: `minisforum` (`GenuineIntel`, family 6, model 183, 24
-/// logical CPUs, shared worker host, `powersave`, `no_turbo=1`, nominal 2200
-/// MHz, widths 1/4/8/24) has been measured and fitted for `DType::F64` and
-/// `DType::C64` (see `docs/worklogs/grouped-auto-route.md` for the generated
-/// `RouteTableRow` entries and >10% regret tables). Those rows are recorded in
-/// the worklog only and do not yet meet the A/A-gated, exclusive-host,
-/// `performance`-governor bar in `docs/worklogs/grouped-auto-route.md`, while
-/// exclusive `evo2` timings remain pending. Activating any non-empty row in
-/// `FITTED_ROWS` also currently requires code changes beyond this table:
-///
-/// 1. On Linux, the first `host_row` call triggers `CpuClass::detect()`
-///    (`std::fs::read_to_string("/proc/cpuinfo")`, 13 allocations), breaking
-///    the first-call / empty-group allocation gates in
-///    `crates/cpueinsum/tests/grouped_prepare_alloc.rs` and
-///    `crates/cpueinsum-blas/tests/alloc_free.rs`.
-/// 2. When a row matches the host, `select_with_row` ignores
-///    `legacy_strided_runs`, breaking 13 existing tests/doctests that call
-///    `GroupedOptions::default().with_strided_runs(true)` and expect batched
-///    strided runs to be planned (12 asserting `strided_runs()` counts or
-///    entries, one of which also asserts `selected_execution() ==
-///    GroupedExecution::StridedRuns`, and 1 asserting the batched-run child
-///    and item layout).
-/// 3. High-width (>10%) regret outliers (up to 4620.8% on `f64` at width 24)
-///    stem from `RouteFit::predict_ns` not modelling `per_job` intra-job lane
-///    parallelism and full-width fused barrier variance on a shared host.
-///
-/// See `docs/worklogs/grouped-auto-route.md` for details and follow-up items.
-pub(crate) const FITTED_ROWS: &[RouteTableRow] = &[];
+/// The `minisforum` row (`GenuineIntel`, family 6, model 183, 24 logical
+/// CPUs, shared worker host, `powersave`, `no_turbo=1`, nominal 2200 MHz,
+/// widths 1/4/8/32) is fitted from
+/// `benchmarks/issue80/exports/export-minisforum-w5.json` (campaign commit
+/// `98b470f28ef8fc064d6a00946a290c4111acb016`, corpus digest
+/// `7a791baf44a119d2`). See `docs/worklogs/grouped-auto-route.md` for the
+/// >10% regret tables and follow-up items.
+pub(crate) const FITTED_ROWS: &[RouteTableRow] = &[
+    RouteTableRow {
+        class: HostClassKey {
+            vendor: "GenuineIntel",
+            family: 6,
+            model: 183,
+            cpus: 24,
+        },
+        dtype: DType::C64,
+        provenance: FitProvenance {
+            corpus_digest: "7a791baf44a119d2",
+            campaign_commit: "98b470f28ef8fc064d6a00946a290c4111acb016",
+            host:
+                "minisforum-i9-13900hx (shared worker host, powersave, no_turbo=1, widths=1/4/8/32)",
+            cpu_mhz: 2200,
+            nproc: 24,
+        },
+        default_width: 1,
+        per_job: RouteFit {
+            fit: ItemFit {
+                fixed_ns: 52.597,
+                muladds_per_ns: 6.205176,
+                parallel_ns: 7.864,
+                per_width_ns: 0.000,
+                slow: 0.0,
+                slow_per_width_ns: 0.0,
+                gain_margin: 0.1700,
+            },
+            task_ns: 10.196,
+            per_geometry_ns: 311.787,
+            tile_muladds: 0.0,
+        },
+        fused: RouteFit {
+            fit: ItemFit {
+                fixed_ns: 252.762,
+                muladds_per_ns: 1.742736,
+                parallel_ns: 24.380,
+                per_width_ns: 0.000,
+                slow: 0.0,
+                slow_per_width_ns: 0.0,
+                gain_margin: 0.2851,
+            },
+            task_ns: 36.060,
+            per_geometry_ns: 385.656,
+            tile_muladds: 17884.5,
+        },
+        strided_runs: Some(RouteFit {
+            fit: ItemFit {
+                fixed_ns: 565.600,
+                muladds_per_ns: 5.688320,
+                parallel_ns: 0.000,
+                per_width_ns: 50.767,
+                slow: 0.0,
+                slow_per_width_ns: 0.0,
+                gain_margin: 0.3473,
+            },
+            task_ns: 0.000,
+            per_geometry_ns: 65.373,
+            tile_muladds: 0.0,
+        }),
+    },
+    RouteTableRow {
+        class: HostClassKey {
+            vendor: "GenuineIntel",
+            family: 6,
+            model: 183,
+            cpus: 24,
+        },
+        dtype: DType::F64,
+        provenance: FitProvenance {
+            corpus_digest: "7a791baf44a119d2",
+            campaign_commit: "98b470f28ef8fc064d6a00946a290c4111acb016",
+            host:
+                "minisforum-i9-13900hx (shared worker host, powersave, no_turbo=1, widths=1/4/8/32)",
+            cpu_mhz: 2200,
+            nproc: 24,
+        },
+        default_width: 1,
+        per_job: RouteFit {
+            fit: ItemFit {
+                fixed_ns: 58.330,
+                muladds_per_ns: 4.391675,
+                parallel_ns: 14.852,
+                per_width_ns: 0.000,
+                slow: 0.0,
+                slow_per_width_ns: 0.0,
+                gain_margin: 0.1791,
+            },
+            task_ns: 2.545,
+            per_geometry_ns: 248.226,
+            tile_muladds: 0.0,
+        },
+        fused: RouteFit {
+            fit: ItemFit {
+                fixed_ns: 118.213,
+                muladds_per_ns: 1.129412,
+                parallel_ns: 13.433,
+                per_width_ns: 0.000,
+                slow: 0.0,
+                slow_per_width_ns: 0.0,
+                gain_margin: 0.2619,
+            },
+            task_ns: 46.195,
+            per_geometry_ns: 437.474,
+            tile_muladds: 28253.9,
+        },
+        strided_runs: Some(RouteFit {
+            fit: ItemFit {
+                fixed_ns: 344.896,
+                muladds_per_ns: 3.839588,
+                parallel_ns: 3175.803,
+                per_width_ns: 272.292,
+                slow: 0.0,
+                slow_per_width_ns: 0.0,
+                gain_margin: 0.5460,
+            },
+            task_ns: 1.098,
+            per_geometry_ns: 100.000,
+            tile_muladds: 0.0,
+        }),
+    },
+];
 
 /// Look up the fitted row for `class` and `dtype` in `table`.
 pub(crate) fn row_in<'a>(
