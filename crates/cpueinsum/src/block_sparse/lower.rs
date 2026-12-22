@@ -72,6 +72,13 @@ impl<T> std::fmt::Debug for BlockSparseStorage<'_, T> {
     }
 }
 
+/// Maximum number of non-unit (`extent >= 2`) modes a non-empty block can have:
+/// `2^BITS` overflows `usize`, so at most `BITS - 1` modes have `extent >= 2`.
+/// Squeezing out unit modes lets [`BlockWalk::for_each`] run iteratively on a
+/// fixed-size stack odometer for arbitrary tensor rank (including high-rank
+/// all-extent-1 blocks) with zero recursion and zero replay allocation.
+const MAX_NON_UNIT_DIMS: usize = usize::BITS as usize;
+
 /// One mode of a [`BlockWalk`].
 #[derive(Clone, Copy, Debug)]
 struct WalkDim {
@@ -87,6 +94,8 @@ struct WalkDim {
 #[derive(Debug)]
 pub(super) struct BlockWalk {
     base: usize,
+    empty: bool,
+    /// Only modes with `extent > 1`; unit modes have fixed coordinate 0.
     dims: Vec<WalkDim>,
 }
 
@@ -99,36 +108,63 @@ impl BlockWalk {
         let base = desc.block_offset(block);
         if desc.block_is_empty(block) {
             // Visits nothing; strides of an empty block are never formed.
-            let dims = vec![WalkDim {
-                extent: 0,
-                src: 0,
-                dst: 0,
-            }];
-            return Ok(Self { base, dims });
+            return Ok(Self {
+                base,
+                empty: true,
+                dims: Vec::new(),
+            });
         }
         let src = block_strides_original(desc, block);
         let dst = canonical_strides(desc, block, req_axes)?;
-        let dims = desc
+        let dims: Vec<WalkDim> = desc
             .block_extents(block)
             .zip(src.into_iter().zip(dst))
-            .map(|(extent, (src, dst))| WalkDim { extent, src, dst })
+            .filter_map(|(extent, (src, dst))| (extent > 1).then_some(WalkDim { extent, src, dst }))
             .collect();
-        Ok(Self { base, dims })
+        if dims.len() > MAX_NON_UNIT_DIMS {
+            return Err(BlockSparseContractError::Overflow {
+                what: "canonical block element count",
+            });
+        }
+        Ok(Self {
+            base,
+            empty: false,
+            dims,
+        })
     }
 
     /// Call `f(buffer index, compact index)` once per element of the block.
     fn for_each(&self, mut f: impl FnMut(usize, usize)) {
-        walk_dims(&self.dims, self.base, 0, &mut f);
-    }
-}
-
-/// Recursion depth is the tensor rank; the first mode is the innermost loop.
-fn walk_dims(dims: &[WalkDim], src: usize, dst: usize, f: &mut impl FnMut(usize, usize)) {
-    match dims.split_last() {
-        None => f(src, dst),
-        Some((dim, inner)) => {
-            for i in 0..dim.extent {
-                walk_dims(inner, src + i * dim.src, dst + i * dim.dst, f);
+        if self.empty {
+            return;
+        }
+        let n = self.dims.len();
+        if n == 0 {
+            f(self.base, 0);
+            return;
+        }
+        // Iterative mixed-radix odometer on the stack; mode 0 is innermost.
+        let mut coords = [0usize; MAX_NON_UNIT_DIMS];
+        let mut src = self.base;
+        let mut dst = 0usize;
+        loop {
+            f(src, dst);
+            let mut mode = 0usize;
+            loop {
+                let dim = self.dims[mode];
+                coords[mode] += 1;
+                if coords[mode] < dim.extent {
+                    src += dim.src;
+                    dst += dim.dst;
+                    break;
+                }
+                coords[mode] = 0;
+                src -= (dim.extent - 1) * dim.src;
+                dst -= (dim.extent - 1) * dim.dst;
+                mode += 1;
+                if mode == n {
+                    return;
+                }
             }
         }
     }

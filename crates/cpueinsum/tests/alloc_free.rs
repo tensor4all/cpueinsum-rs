@@ -1,10 +1,13 @@
-//! Rust-owned allocation gates for the raw steady-state paths (#23).
+//! Rust-owned allocation gates for the raw steady-state paths (#23, #81).
 //!
 //! The counter arms only around the measured calls and counts Rust's global
 //! allocator. A linked C library's own allocations (a BLAS provider, faer's
 //! thread pool) are outside it by construction, so every assertion here is
-//! "no Rust-owned allocation", never "no allocation anywhere". The measured
-//! calls are all serial, so no pool task can be attributed to them.
+//! "no Rust-owned allocation", never "no allocation anywhere". The serial gates
+//! run before any thread pool is constructed; the threaded block-sparse replay
+//! gate runs last and takes the minimum over several consecutive warm calls so
+//! a stray one-off from another thread does not flake while any per-call
+//! allocation still fails.
 //!
 //! One test drives every gate: the counter is process-global, so a second
 //! concurrent test would be counted too.
@@ -13,13 +16,15 @@ use std::alloc::{GlobalAlloc, Layout as AllocLayout, System};
 use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use cpueinsum::block_sparse::{BlockSparseDesc, BlockSparsePlan, BlockSparseStorage};
+use cpueinsum::block_sparse::{
+    BlockSparseDesc, BlockSparseLowering, BlockSparsePlan, BlockSparseStorage,
+};
 use cpueinsum::strided_view::{StridedView, StridedViewMut};
 use cpueinsum::tcontract::api::{CSpec, DType, Labels, LayoutSpec, OperandSpec, Problem};
 use cpueinsum::tcontract::{OutputContract, PlanConfig, SliceAccumulationSource};
 use cpueinsum::{
-    ArenaProvider, BinaryPlan, EinsumPlan, EinsumSpec, Exec, GroupedGemmJob, GroupedPlan, Layout,
-    Scratch, Workspace,
+    ArenaProvider, BatchPolicy, BatchStrategy, BinaryPlan, EinsumPlan, EinsumSpec, Exec,
+    GroupedGemmJob, GroupedPlan, GroupedRoute, Layout, Pool, Scratch, Workspace,
 };
 use t4a_desc::ScalarKind;
 
@@ -199,8 +204,9 @@ fn raw_steady_state_paths_allocate_no_rust_memory() {
     block_sparse_warm_replay();
 }
 
-/// G9: a warm block-sparse replay through every per-block CPU path: packed A,
-/// staged D, an unreachable D block, ordered ragged-K waves, and `alpha = 0`.
+/// G9: warm block-sparse replay through every per-block CPU path — packed A,
+/// direct B, reached direct D, reached staged D, an unreachable D block,
+/// ordered ragged-K waves, `alpha = 0`, and multi-lane threaded replay.
 fn block_sparse_warm_replay() {
     let desc = |sections: Vec<usize>,
                 extents: Vec<usize>,
@@ -209,48 +215,117 @@ fn block_sparse_warm_replay() {
                 strides: Option<Vec<usize>>| {
         BlockSparseDesc::new(ScalarKind::F64, sections, extents, coords, offsets, strides).unwrap()
     };
-    // A is stored (k, i), so both blocks must be packed. K sections are 2 and 3.
+    // A is stored (k, i) -> modes [1, 0], so all four blocks are packed.
+    // K sections are [2, 3] (ragged -> 2 ordered waves), I sections are [2, 2].
     let a = desc(
-        vec![2, 1],
-        vec![2, 3, 2],
-        vec![0, 0, 1, 0],
-        vec![0, 4],
-        None,
-    );
-    let b = desc(
         vec![2, 2],
-        vec![2, 3, 2, 1],
-        vec![0, 0, 1, 0],
-        vec![0, 4],
+        vec![2, 3, 2, 2],
+        vec![0, 0, 1, 0, 0, 1, 1, 1],
+        vec![0, 4, 10, 14],
         None,
     );
-    // D(0,0) has row stride 2 and is staged; D(0,1) is reached by no pair.
+    // B is stored (k, j) -> modes [1, 2], direct; J sections are [2, 2, 1].
+    // Only j = 0 and j = 1 exist, so D(_, 2) is unreachable.
+    let b = desc(
+        vec![2, 3],
+        vec![2, 3, 2, 2, 1],
+        vec![0, 0, 1, 0, 0, 1, 1, 1],
+        vec![0, 4, 10, 14],
+        None,
+    );
+    // D(0,0) and D(1,0) have row stride 2 and are staged (2 staged jobs/wave);
+    // D(0,1) and D(1,1) have canonical strides [1, 2] and are reached direct D
+    // (2 direct jobs/wave); D(0,2) is unreachable.
     let d = desc(
-        vec![1, 2],
-        vec![2, 2, 1],
-        vec![0, 0, 0, 1],
-        vec![0, 8],
-        Some(vec![2, 4, 1, 2]),
+        vec![2, 3],
+        vec![2, 2, 2, 2, 1],
+        vec![0, 0, 1, 0, 0, 1, 1, 1, 0, 2],
+        vec![0, 8, 16, 20, 24],
+        Some(vec![2, 4, 2, 4, 1, 2, 1, 2, 1, 2]),
     );
     let plan = BlockSparsePlan::<f64>::prepare(&a, &[1, 0], &b, &[1, 2], &d, &[0, 2]).unwrap();
-    assert_eq!(plan.structure().waves, 2);
-    let lhs = vec![1.0; 10];
-    let rhs = vec![1.0; 10];
+    let structure = plan.structure();
+    assert_eq!(structure.waves, 2);
+    assert_eq!(structure.jobs_per_wave, vec![4, 4]);
+    assert_eq!(
+        structure.lowerings,
+        vec![
+            BlockSparseLowering::Waves { pairs: 2 },
+            BlockSparseLowering::Waves { pairs: 2 },
+            BlockSparseLowering::Waves { pairs: 2 },
+            BlockSparseLowering::Waves { pairs: 2 },
+            BlockSparseLowering::Unreachable,
+        ]
+    );
+    let lhs: Vec<f64> = (0..a.required_len())
+        .map(|i| (i % 7) as f64 + 0.5)
+        .collect();
+    let rhs: Vec<f64> = (0..b.required_len())
+        .map(|i| (i % 5) as f64 - 1.25)
+        .collect();
+    let cd_init: Vec<f64> = (0..d.required_len())
+        .map(|i| (i % 3) as f64 + 1.0)
+        .collect();
     let mut scratch = vec![0.0; plan.scratch_len()];
+
+    // Serial warm replay (2 waves x {direct D, staged D} = 4 grouped wave plans).
     let arena = ArenaProvider::new();
-    let mut exec = Exec::serial_with_workspace(&arena);
+    let mut serial_out = cd_init.clone();
+    {
+        let mut exec = Exec::serial_with_workspace(&arena);
+        let mut run = plan
+            .bind(exec.reborrow(), BlockSparseStorage::Caller(&mut scratch))
+            .unwrap();
+        run.execute(1.0, &lhs, &rhs, 0.5, &mut serial_out).unwrap();
+        assert_eq!(run.last_routes(), &[GroupedRoute::Serial; 4]);
+        for (alpha, beta) in [(1.0, 0.5), (1.0, 0.0), (0.0, 0.5)] {
+            let mut cd = cd_init.clone();
+            let allocations = measure(|| {
+                run.execute(alpha, &lhs, &rhs, beta, &mut cd).unwrap();
+            });
+            assert_eq!(
+                allocations, 0,
+                "serial block-sparse warm replay at alpha={alpha}, beta={beta}"
+            );
+        }
+    }
+
+    // Threaded warm replay: 2-lane Outer dispatch exercises GroupedPlan::run_lanes
+    // on both reached direct-D and reached staged-D wave plans.
+    let thread_pool = threadteam::Pool::builder().threads(2).build().unwrap();
+    let pool = Pool::borrow(&thread_pool);
+    let mut exec = Exec::new(&pool, 2)
+        .unwrap()
+        .with_batch_policy(BatchPolicy::new(BatchStrategy::Outer));
     let mut run = plan
         .bind(exec.reborrow(), BlockSparseStorage::Caller(&mut scratch))
         .unwrap();
-    let mut cd = vec![1.0; 10];
-    run.execute(1.0, &lhs, &rhs, 0.5, &mut cd).unwrap();
+    let mut parallel_out = cd_init.clone();
+    for _ in 0..5 {
+        parallel_out.copy_from_slice(&cd_init);
+        run.execute(1.0, &lhs, &rhs, 0.5, &mut parallel_out)
+            .unwrap();
+    }
+    assert_eq!(run.last_routes(), &[GroupedRoute::Outer { lanes: 2 }; 4]);
+    assert_eq!(
+        parallel_out.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+        serial_out.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+    );
+    const MEASURED_CALLS: usize = 5;
     for (alpha, beta) in [(1.0, 0.5), (1.0, 0.0), (0.0, 0.5)] {
-        let allocations = measure(|| {
-            run.execute(alpha, &lhs, &rhs, beta, &mut cd).unwrap();
-        });
+        let mut cd = cd_init.clone();
+        let allocations = (0..MEASURED_CALLS)
+            .map(|_| {
+                cd.copy_from_slice(&cd_init);
+                measure(|| {
+                    run.execute(alpha, &lhs, &rhs, beta, &mut cd).unwrap();
+                })
+            })
+            .min()
+            .unwrap();
         assert_eq!(
             allocations, 0,
-            "block-sparse warm replay at alpha={alpha}, beta={beta}"
+            "threaded block-sparse warm replay at alpha={alpha}, beta={beta}"
         );
     }
 }
