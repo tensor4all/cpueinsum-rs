@@ -13,6 +13,7 @@ use std::alloc::{GlobalAlloc, Layout as AllocLayout, System};
 use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use cpueinsum::block_sparse::{BlockSparseDesc, BlockSparsePlan, BlockSparseStorage};
 use cpueinsum::strided_view::{StridedView, StridedViewMut};
 use cpueinsum::tcontract::api::{CSpec, DType, Labels, LayoutSpec, OperandSpec, Problem};
 use cpueinsum::tcontract::{OutputContract, PlanConfig, SliceAccumulationSource};
@@ -20,6 +21,7 @@ use cpueinsum::{
     ArenaProvider, BinaryPlan, EinsumPlan, EinsumSpec, Exec, GroupedGemmJob, GroupedPlan, Layout,
     Scratch, Workspace,
 };
+use t4a_desc::ScalarKind;
 
 struct Counting;
 
@@ -193,4 +195,62 @@ fn raw_steady_state_paths_allocate_no_rust_memory() {
         plan_allocations[2], plan_allocations[1],
         "grouped plan allocations: J=64 vs J=8"
     );
+
+    block_sparse_warm_replay();
+}
+
+/// G9: a warm block-sparse replay through every per-block CPU path: packed A,
+/// staged D, an unreachable D block, ordered ragged-K waves, and `alpha = 0`.
+fn block_sparse_warm_replay() {
+    let desc = |sections: Vec<usize>,
+                extents: Vec<usize>,
+                coords: Vec<usize>,
+                offsets: Vec<usize>,
+                strides: Option<Vec<usize>>| {
+        BlockSparseDesc::new(ScalarKind::F64, sections, extents, coords, offsets, strides).unwrap()
+    };
+    // A is stored (k, i), so both blocks must be packed. K sections are 2 and 3.
+    let a = desc(
+        vec![2, 1],
+        vec![2, 3, 2],
+        vec![0, 0, 1, 0],
+        vec![0, 4],
+        None,
+    );
+    let b = desc(
+        vec![2, 2],
+        vec![2, 3, 2, 1],
+        vec![0, 0, 1, 0],
+        vec![0, 4],
+        None,
+    );
+    // D(0,0) has row stride 2 and is staged; D(0,1) is reached by no pair.
+    let d = desc(
+        vec![1, 2],
+        vec![2, 2, 1],
+        vec![0, 0, 0, 1],
+        vec![0, 8],
+        Some(vec![2, 4, 1, 2]),
+    );
+    let plan = BlockSparsePlan::<f64>::prepare(&a, &[1, 0], &b, &[1, 2], &d, &[0, 2]).unwrap();
+    assert_eq!(plan.structure().waves, 2);
+    let lhs = vec![1.0; 10];
+    let rhs = vec![1.0; 10];
+    let mut scratch = vec![0.0; plan.scratch_len()];
+    let arena = ArenaProvider::new();
+    let mut exec = Exec::serial_with_workspace(&arena);
+    let mut run = plan
+        .bind(exec.reborrow(), BlockSparseStorage::Caller(&mut scratch))
+        .unwrap();
+    let mut cd = vec![1.0; 10];
+    run.execute(1.0, &lhs, &rhs, 0.5, &mut cd).unwrap();
+    for (alpha, beta) in [(1.0, 0.5), (1.0, 0.0), (0.0, 0.5)] {
+        let allocations = measure(|| {
+            run.execute(alpha, &lhs, &rhs, beta, &mut cd).unwrap();
+        });
+        assert_eq!(
+            allocations, 0,
+            "block-sparse warm replay at alpha={alpha}, beta={beta}"
+        );
+    }
 }

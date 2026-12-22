@@ -72,9 +72,71 @@ impl<T> std::fmt::Debug for BlockSparseStorage<'_, T> {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// One mode of a [`BlockWalk`].
+#[derive(Clone, Copy, Debug)]
+struct WalkDim {
+    extent: usize,
+    /// Element stride in the operand buffer.
+    src: usize,
+    /// Element stride in the compact copy in canonical axis order.
+    dst: usize,
+}
+
+/// Element traversal of one block, built at prepare time so that replay does
+/// not allocate.
+#[derive(Debug)]
+pub(super) struct BlockWalk {
+    base: usize,
+    dims: Vec<WalkDim>,
+}
+
+impl BlockWalk {
+    fn new(
+        desc: &BlockSparseDesc,
+        block: usize,
+        req_axes: &[usize],
+    ) -> Result<Self, BlockSparseContractError> {
+        let base = desc.block_offset(block);
+        if desc.block_is_empty(block) {
+            // Visits nothing; strides of an empty block are never formed.
+            let dims = vec![WalkDim {
+                extent: 0,
+                src: 0,
+                dst: 0,
+            }];
+            return Ok(Self { base, dims });
+        }
+        let src = block_strides_original(desc, block);
+        let dst = canonical_strides(desc, block, req_axes)?;
+        let dims = desc
+            .block_extents(block)
+            .zip(src.into_iter().zip(dst))
+            .map(|(extent, (src, dst))| WalkDim { extent, src, dst })
+            .collect();
+        Ok(Self { base, dims })
+    }
+
+    /// Call `f(buffer index, compact index)` once per element of the block.
+    fn for_each(&self, mut f: impl FnMut(usize, usize)) {
+        walk_dims(&self.dims, self.base, 0, &mut f);
+    }
+}
+
+/// Recursion depth is the tensor rank; the first mode is the innermost loop.
+fn walk_dims(dims: &[WalkDim], src: usize, dst: usize, f: &mut impl FnMut(usize, usize)) {
+    match dims.split_last() {
+        None => f(src, dst),
+        Some((dim, inner)) => {
+            for i in 0..dim.extent {
+                walk_dims(inner, src + i * dim.src, dst + i * dim.dst, f);
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
 pub(super) struct PackBlock {
-    pub(super) block: usize,
+    pub(super) walk: BlockWalk,
     pub(super) dst: usize,
 }
 
@@ -144,12 +206,11 @@ pub(super) const MERGED_B: usize = 4;
 pub(super) struct LayoutPlan<T: Scalar> {
     pub(super) region_len: [usize; REGION_COUNT],
     pub(super) scratch_len: usize,
-    pub(super) req_a: Vec<usize>,
-    pub(super) req_b: Vec<usize>,
-    pub(super) req_d: Vec<usize>,
     pub(super) pack_a: Vec<PackBlock>,
     pub(super) pack_b: Vec<PackBlock>,
     pub(super) staged_d: Vec<StagedBlock>,
+    /// One walk per D block, in descriptor order.
+    pub(super) walk_d: Vec<BlockWalk>,
     pub(super) unreachable_d: Vec<usize>,
     pub(super) merged: Vec<MergedPlan>,
     pub(super) waves: Vec<Vec<WavePlan<T>>>,
@@ -329,99 +390,24 @@ fn product_axes(
     Ok(prod)
 }
 
-fn for_each_index(
-    desc: &BlockSparseDesc,
-    block: usize,
-    req_axes: &[usize],
-    mut f: impl FnMut(usize, usize),
-) -> Result<(), BlockSparseContractError> {
-    let n = desc.num_modes();
-    let extents: Vec<usize> = desc.block_extents(block).collect();
-    if extents.contains(&0) {
-        return Ok(());
-    }
-    let orig = block_strides_original(desc, block);
-    let canon = canonical_strides(desc, block, req_axes)?;
-    let base = desc.block_offset(block);
-    let mut coords = vec![0usize; n];
-    loop {
-        let mut src_idx = base;
-        let mut dst_idx = 0usize;
-        for mode in 0..n {
-            src_idx += coords[mode] * orig[mode];
-            dst_idx += coords[mode] * canon[mode];
-        }
-        f(src_idx, dst_idx);
-        let mut mode = 0usize;
-        loop {
-            if mode == n {
-                return Ok(());
-            }
-            coords[mode] += 1;
-            if coords[mode] < extents[mode] {
-                break;
-            }
-            coords[mode] = 0;
-            mode += 1;
-        }
-    }
+fn pack_block<T: Scalar>(walk: &BlockWalk, src: &[T], dst: &mut [T], dst_offset: usize) {
+    walk.for_each(|src_i, dst_i| dst[dst_offset + dst_i] = src[src_i]);
 }
 
-fn pack_block<T: Scalar>(
-    desc: &BlockSparseDesc,
-    block: usize,
-    req_axes: &[usize],
-    src: &[T],
-    dst: &mut [T],
-    dst_offset: usize,
-) -> Result<(), BlockSparseContractError> {
-    for_each_index(desc, block, req_axes, |src_i, dst_i| {
-        dst[dst_offset + dst_i] = src[src_i];
-    })
+fn scatter_block<T: Scalar>(walk: &BlockWalk, staged: &[T], src_offset: usize, cd: &mut [T]) {
+    walk.for_each(|cd_i, staged_i| cd[cd_i] = staged[src_offset + staged_i]);
 }
 
-fn gather_block<T: Scalar>(
-    desc: &BlockSparseDesc,
-    block: usize,
-    req_axes: &[usize],
-    cd: &[T],
-    staged: &mut [T],
-    dst_offset: usize,
-) -> Result<(), BlockSparseContractError> {
-    for_each_index(desc, block, req_axes, |src_i, dst_i| {
-        staged[dst_offset + dst_i] = cd[src_i];
-    })
-}
-
-fn scatter_block<T: Scalar>(
-    desc: &BlockSparseDesc,
-    block: usize,
-    req_axes: &[usize],
-    staged: &[T],
-    src_offset: usize,
-    cd: &mut [T],
-) -> Result<(), BlockSparseContractError> {
-    for_each_index(desc, block, req_axes, |cd_i, staged_i| {
-        cd[cd_i] = staged[src_offset + staged_i];
-    })
-}
-
-fn apply_beta_block<T: Scalar>(
-    desc: &BlockSparseDesc,
-    block: usize,
-    req_axes: &[usize],
-    beta: T,
-    cd: &mut [T],
-) -> Result<(), BlockSparseContractError> {
+fn apply_beta_block<T: Scalar>(walk: &BlockWalk, beta: T, cd: &mut [T]) {
     let zero = beta == T::default();
-    for_each_index(desc, block, req_axes, |cd_i, _| {
+    walk.for_each(|cd_i, _| {
         if zero {
             // Strong zero: do not read the previous value (which may be NaN).
             cd[cd_i] = T::default();
         } else {
             cd[cd_i] = cd[cd_i] * beta;
         }
-    })
+    });
 }
 
 fn scratch_split<'a, T>(
@@ -477,7 +463,7 @@ impl<T: Scalar> BlockSparsePlan<T> {
                 a_direct.push(false);
                 a_offset.push(region_len[PACKED_A]);
                 pack_a.push(PackBlock {
-                    block,
+                    walk: BlockWalk::new(a, block, &req_a)?,
                     dst: region_len[PACKED_A],
                 });
                 region_len[PACKED_A] = region_len[PACKED_A].checked_add(len).ok_or(
@@ -499,7 +485,7 @@ impl<T: Scalar> BlockSparsePlan<T> {
                 b_direct.push(false);
                 b_offset.push(region_len[PACKED_B]);
                 pack_b.push(PackBlock {
-                    block,
+                    walk: BlockWalk::new(b, block, &req_b)?,
                     dst: region_len[PACKED_B],
                 });
                 region_len[PACKED_B] = region_len[PACKED_B].checked_add(len).ok_or(
@@ -515,9 +501,11 @@ impl<T: Scalar> BlockSparsePlan<T> {
         let mut d_offset = Vec::with_capacity(d.num_blocks());
         let mut d_len = Vec::with_capacity(d.num_blocks());
         let mut staged_d = Vec::new();
+        let mut walk_d = Vec::with_capacity(d.num_blocks());
         for block in 0..d.num_blocks() {
             let len = canonical_len(d, block, &req_d)?;
             d_len.push(len);
+            walk_d.push(BlockWalk::new(d, block, &req_d)?);
             if block_is_direct(d, block, &req_d)? {
                 d_direct.push(true);
                 d_offset.push(d.block_offset(block));
@@ -786,12 +774,10 @@ impl<T: Scalar> BlockSparsePlan<T> {
         let layout = LayoutPlan {
             region_len,
             scratch_len,
-            req_a,
-            req_b,
-            req_d,
             pack_a,
             pack_b,
             staged_d,
+            walk_d,
             unreachable_d,
             merged,
             waves,
@@ -844,9 +830,8 @@ impl<T: Scalar> BlockSparsePlan<T> {
 
         // Zero alpha or no products: apply only the beta rule, reading no input.
         if alpha == T::default() {
-            for block in 0..self.desc_d.num_blocks() {
-                apply_beta_block(&self.desc_d, block, &self.layout.req_d, beta, cd)
-                    .map_err(contract)?;
+            for walk in &self.layout.walk_d {
+                apply_beta_block(walk, beta, cd);
             }
             return Ok(());
         }
@@ -856,39 +841,16 @@ impl<T: Scalar> BlockSparsePlan<T> {
             scratch_split(scratch, &self.layout.region_len);
 
         for pack in &self.layout.pack_a {
-            pack_block(
-                &self.desc_a,
-                pack.block,
-                &self.layout.req_a,
-                a,
-                packed_a,
-                pack.dst,
-            )
-            .map_err(contract)?;
+            pack_block(&pack.walk, a, packed_a, pack.dst);
         }
         for pack in &self.layout.pack_b {
-            pack_block(
-                &self.desc_b,
-                pack.block,
-                &self.layout.req_b,
-                b,
-                packed_b,
-                pack.dst,
-            )
-            .map_err(contract)?;
+            pack_block(&pack.walk, b, packed_b, pack.dst);
         }
 
         if beta != T::default() {
             for staged in &self.layout.staged_d {
-                gather_block(
-                    &self.desc_d,
-                    staged.block,
-                    &self.layout.req_d,
-                    cd,
-                    staged_d,
-                    staged.dst,
-                )
-                .map_err(contract)?;
+                // Gathering is packing from C/D into the staged copy.
+                pack_block(&self.layout.walk_d[staged.block], cd, staged_d, staged.dst);
             }
         }
 
@@ -920,7 +882,7 @@ impl<T: Scalar> BlockSparsePlan<T> {
 
         // Apply beta to destination blocks no pair reaches.
         for &di in &self.layout.unreachable_d {
-            apply_beta_block(&self.desc_d, di, &self.layout.req_d, beta, cd).map_err(contract)?;
+            apply_beta_block(&self.layout.walk_d[di], beta, cd);
         }
 
         for (w, wave) in self.layout.waves.iter().enumerate() {
@@ -948,15 +910,7 @@ impl<T: Scalar> BlockSparsePlan<T> {
         }
 
         for staged in &self.layout.staged_d {
-            scatter_block(
-                &self.desc_d,
-                staged.block,
-                &self.layout.req_d,
-                staged_d,
-                staged.dst,
-                cd,
-            )
-            .map_err(contract)?;
+            scatter_block(&self.layout.walk_d[staged.block], staged_d, staged.dst, cd);
         }
         Ok(())
     }

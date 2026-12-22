@@ -10,6 +10,12 @@ release commits and their tags (`git tag -l 'cpueinsum-v*'`).
 
 ## [Unreleased]
 
+### Fixed
+
+- A warm `BlockSparseRun::execute` no longer allocates while packing, gathering,
+  scattering or applying `beta` to blocks; the block traversals are built at
+  prepare time (tensor4all/cpueinsum-rs#81).
+
 ## [0.21.0] - 2026-12-20
 
 Released together: `cpueinsum` 0.21.0 and `cpueinsum-blas` 0.21.0, on the
