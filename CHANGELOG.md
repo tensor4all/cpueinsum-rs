@@ -12,15 +12,13 @@ release commits and their tags (`git tag -l 'cpueinsum-v*'`).
 
 ### Fixed
 
-- Warm serial and single-thread-per-lane parallel replays of
-  `BlockSparseRun::execute` and `GroupedPlan::execute_into` /
-  `execute_into_accum` no longer allocate Rust-owned memory: block traversals
-  are prepared once and walked iteratively with constant stack space, and
-  grouped parallel lane dispatch reuses cached lane-slot tables via
-  `fork_sized_slots` instead of allocating per-call `Vec`/`Mutex` state
-  (multi-thread child GEMMs and contended concurrent calls on the same
-  `GroupedPlan` remain outside this zero-allocation guarantee)
-  (tensor4all/cpueinsum-rs#81).
+- Eliminate per-call block-traversal allocations in `BlockSparseRun::execute`
+  and per-call parallel lane bookkeeping allocations in
+  `GroupedPlan::execute_into` / `execute_into_accum`: block traversals are
+  prepared once and walked iteratively with constant stack space, and
+  uncontended warm parallel lane dispatch reuses cached lane-slot tables via
+  `fork_sized_slots` instead of allocating fresh `Vec`/`Mutex` state on each
+  call (tensor4all/cpueinsum-rs#81).
 
 ## [0.21.0] - 2026-12-20
 
