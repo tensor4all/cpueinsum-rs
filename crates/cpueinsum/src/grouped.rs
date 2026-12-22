@@ -2339,20 +2339,47 @@ impl<T: Scalar> GroupedPlan<T> {
 
         // Parallel: one contiguous job range per lane, each owning the output
         // chunk that covers its jobs' ranges. Only `lanes` (already clamped to
-        // the budget) chunks are collected -- never one slot per job. Each
-        // chunk sits behind its own uncontended `Mutex` only to lend it to its
-        // lane through the shared `fork` callback.
+        // the budget) slots are prepared -- never one per job. The share vector
+        // and slot table are parked in `LaneCache` and recycled in place so a
+        // warm replay allocates nothing and holds no per-call `Mutex` (on Apple
+        // targets a fresh `Mutex` allocates on its first lock).
         //
         // Boundaries are monotone even though empty jobs sort last and may carry
         // a smaller offset: an empty job contributes no output, so it must never
         // pull a boundary back and leave an earlier non-empty job without room.
+        let mut local;
+        let mut guard;
+        let cache: &mut LaneCache = match self.lanes.try_lock() {
+            Ok(held) => {
+                guard = held;
+                &mut guard
+            }
+            Err(TryLockError::Poisoned(poison)) => {
+                guard = poison.into_inner();
+                &mut guard
+            }
+            Err(TryLockError::WouldBlock) => {
+                local = LaneCache::default();
+                &mut local
+            }
+        };
+        let LaneCache {
+            lane_shares,
+            lane_slots: parked_slots,
+            ..
+        } = cache;
+        let item_budget = NonZeroUsize::new(item_threads).unwrap_or(NonZeroUsize::MIN);
+        lane_shares.clear();
+        lane_shares.resize(lanes, item_budget.get());
+
         let lane_range = |lane: usize| {
             let base = item_count / lanes;
             let rem = item_count % lanes;
             let lo = lane * base + lane.min(rem);
             (lo, lo + base + usize::from(lane < rem))
         };
-        let mut lane_chunks = Vec::with_capacity(lanes);
+        let mut lane_slots: Vec<ChunkSlot<'d, D, R>> = recycle(core::mem::take(parked_slots));
+        lane_slots.reserve_exact(lanes);
         let out_len = out.len();
         let mut remaining: &'d mut [D] = out;
         let mut cursor = 0usize;
@@ -2375,82 +2402,82 @@ impl<T: Scalar> GroupedPlan<T> {
             let current = core::mem::take(&mut remaining);
             let (chunk, tail) = current.split_at_mut(end - cursor);
             remaining = tail;
-            lane_chunks.push(Mutex::new((cursor, chunk)));
+            lane_slots.push((cursor, chunk, Vec::new(), None));
             cursor = end;
         }
-        let failure: Mutex<Option<(usize, Error)>> = Mutex::new(None);
-        // Successful receipts are disjoint output slices, so they are collected
-        // lane-locally and appended once per lane after the fork.
-        let receipts: Mutex<Vec<R>> = Mutex::new(Vec::new());
-        // Each lane is one forked child of the caller's token: `fork` gives
-        // lane `i` its share of the budget, and every share is at least
-        // `item_threads` because `lanes * item_threads <= budget`.
+        // Each lane is one forked child of the caller's token with share
+        // `item_threads` (`lanes * item_threads <= budget`), lent its own slot
+        // exclusively by `fork_sized_slots` with no lock.
         let workspace = exec.workspace();
         let policy = widths.item_policy();
-        let item_budget = NonZeroUsize::new(item_threads).unwrap_or(NonZeroUsize::MIN);
-        exec.token().fork(lanes, |lane, token| {
-            let mut single_exec = if S::MAY_BATCH {
-                widths.single_context_from(workspace)
-            } else {
-                None
-            };
-            let mut lane_exec = Exec::from_token(token.limit(item_budget), workspace, policy);
-            let (lo, hi) = lane_range(lane);
-            let mut lane_receipts: Vec<R> = Vec::new();
-            let mut guard = lane_chunks[lane]
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
-            let (base_offset, chunk) = &mut *guard;
-            let base_offset = *base_offset;
-            let mut lane_cursor = 0usize;
-            for source in &items[lo..hi] {
-                let (out_start, out_len) = source.out_range();
-                let current = core::mem::take(chunk);
-                let d = if out_len == 0 {
-                    let (slice, tail) = current.split_at_mut(0);
-                    *chunk = tail;
-                    slice
+        let forked = exec.token().fork_sized_slots(
+            lane_shares,
+            &mut lane_slots,
+            |lane, (base_offset, chunk, lane_receipts, lane_failure), token| {
+                let mut single_exec = if S::MAY_BATCH {
+                    widths.single_context_from(workspace)
                 } else {
-                    let start = out_start - base_offset;
-                    let (_, rest) = current.split_at_mut(start - lane_cursor);
-                    let (slice, tail) = rest.split_at_mut(out_len);
-                    *chunk = tail;
-                    lane_cursor = start + out_len;
-                    slice
+                    None
                 };
-                let item = source.job_item(plans, lhs, rhs, d);
-                let result = match &mut single_exec {
-                    Some(single) if !source.batched() => run(item, single),
-                    _ => run(item, &mut lane_exec),
-                };
-                match result {
-                    Ok(receipt) => lane_receipts.push(receipt),
-                    Err(error) => {
-                        let mut slot = failure.lock().unwrap_or_else(|poison| poison.into_inner());
-                        // Recording by id, not by arrival, keeps the reported error
-                        // independent of lane scheduling.
-                        keep_lowest(&mut slot, source.id(), error);
+                let mut lane_exec = Exec::from_token(token, workspace, policy);
+                let (lo, hi) = lane_range(lane);
+                let base_offset = *base_offset;
+                let mut lane_cursor = 0usize;
+                for source in &items[lo..hi] {
+                    let (out_start, out_len) = source.out_range();
+                    let current = core::mem::take(chunk);
+                    let d = if out_len == 0 {
+                        let (slice, tail) = current.split_at_mut(0);
+                        *chunk = tail;
+                        slice
+                    } else {
+                        let start = out_start - base_offset;
+                        let (_, rest) = current.split_at_mut(start - lane_cursor);
+                        let (slice, tail) = rest.split_at_mut(out_len);
+                        *chunk = tail;
+                        lane_cursor = start + out_len;
+                        slice
+                    };
+                    let item = source.job_item(plans, lhs, rhs, d);
+                    let result = match &mut single_exec {
+                        Some(single) if !source.batched() => run(item, single),
+                        _ => run(item, &mut lane_exec),
+                    };
+                    match result {
+                        Ok(receipt) => lane_receipts.push(receipt),
+                        Err(error) => keep_lowest(lane_failure, source.id(), error),
                     }
                 }
+            },
+        );
+        // Every lane's receipts into the first lane's vector (zero-sized on the
+        // initialized path, so no allocation there), and the lowest failure
+        // over all lanes.
+        let mut failure: Option<(usize, Error)> = None;
+        let mut receipts: Vec<R> = Vec::new();
+        for (_, _, lane_receipts, lane_failure) in lane_slots.iter_mut() {
+            if let Some((id, error)) = lane_failure.take() {
+                keep_lowest(&mut failure, id, error);
             }
-            if !lane_receipts.is_empty() {
-                receipts
-                    .lock()
-                    .unwrap_or_else(|poison| poison.into_inner())
-                    .append(&mut lane_receipts);
+            if receipts.is_empty() {
+                core::mem::swap(&mut receipts, lane_receipts);
+            } else {
+                receipts.append(lane_receipts);
             }
-        });
-        match failure
-            .into_inner()
-            .unwrap_or_else(|poison| poison.into_inner())
-        {
+        }
+        *parked_slots = recycle(lane_slots);
+        if let Err(source) = forked {
+            // INVARIANT: unreachable in practice: the shares are nonzero, one
+            // per lane, and sum to `lanes * item_threads <= exec.budget()`.
+            let step = items.iter().map(ItemSource::id).min().unwrap_or(0);
+            return Err(Error::Contract {
+                step,
+                source: tcontract_exec::ExecError::from(source).into(),
+            });
+        }
+        match failure {
             Some((_, error)) => Err(error),
-            None => Ok((
-                route,
-                receipts
-                    .into_inner()
-                    .unwrap_or_else(|poison| poison.into_inner()),
-            )),
+            None => Ok((route, receipts)),
         }
     }
 
@@ -2784,7 +2811,18 @@ struct LaneCache {
     /// re-typed by [`recycle`] so a warm call allocates neither.
     filed: Vec<Option<&'static mut [u8]>>,
     parts: Vec<LaneSlot<'static, 'static, u8, ()>>,
+    /// The parked allocations of a multi-lane `run_lanes` call (per-lane share
+    /// counts and per-lane output chunks/receipts/failures), emptied and
+    /// re-typed by [`recycle`] so a warm replay allocates neither.
+    lane_shares: Vec<usize>,
+    lane_slots: Vec<ChunkSlot<'static, u8, ()>>,
 }
+
+/// One lane's slot in a multi-lane `run_lanes` call: its base offset, output
+/// chunk, receipts and lowest failure. Its layout does not depend on `D` or
+/// `R` (a slice reference and a `Vec` are two and three words), so the parked
+/// table is re-typed by [`recycle`] in place.
+type ChunkSlot<'d, D, R> = (usize, &'d mut [D], Vec<R>, Option<(usize, Error)>);
 
 /// One lane's slot in a placed call: its part of the filed output slices, its
 /// receipts and its lowest failure. Its layout does not depend on `D` or `R`

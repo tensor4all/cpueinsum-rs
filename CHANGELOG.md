@@ -10,6 +10,16 @@ release commits and their tags (`git tag -l 'cpueinsum-v*'`).
 
 ## [Unreleased]
 
+### Fixed
+
+- Eliminate per-call block-traversal allocations in `BlockSparseRun::execute`
+  and per-call parallel lane bookkeeping allocations in
+  `GroupedPlan::execute_into` / `execute_into_accum`: block traversals are
+  prepared once and walked iteratively with constant stack space, and
+  uncontended warm parallel lane dispatch reuses cached lane-slot tables via
+  `fork_sized_slots` instead of allocating fresh `Vec`/`Mutex` state on each
+  call (tensor4all/cpueinsum-rs#81).
+
 ## [0.21.0] - 2026-12-20
 
 Released together: `cpueinsum` 0.21.0 and `cpueinsum-blas` 0.21.0, on the

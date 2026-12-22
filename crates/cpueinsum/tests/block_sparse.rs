@@ -1024,3 +1024,146 @@ fn team_local_storage_paths() {
         );
     }
 }
+
+#[test]
+fn high_rank_all_extent_one_block_does_not_overflow_stack() {
+    // Run on a 1 MiB stack: rank-deep recursion at rank 65_536 would overflow
+    // the stack even on a beta-only replay, whereas iterative traversal uses
+    // constant stack space.
+    std::thread::Builder::new()
+        .name("high-rank-block-sparse".into())
+        .stack_size(1024 * 1024)
+        .spawn(|| {
+            const RANK: usize = 65_536;
+            let unit_desc = || {
+                BlockSparseDesc::new(
+                    ScalarKind::F64,
+                    vec![1; RANK],
+                    vec![1; RANK],
+                    vec![0; RANK],
+                    vec![0],
+                    None,
+                )
+                .unwrap()
+            };
+            let a = unit_desc();
+            let b = unit_desc();
+            let d = unit_desc();
+            // Mode 0 is M, mode 1 is K, mode RANK is N, modes 2..RANK are batch.
+            let modes_a: Vec<i32> = (0..RANK as i32).collect();
+            let mut modes_b = Vec::with_capacity(RANK);
+            modes_b.push(1);
+            modes_b.push(RANK as i32);
+            modes_b.extend(2..RANK as i32);
+            let mut modes_d = Vec::with_capacity(RANK);
+            modes_d.push(0);
+            modes_d.push(RANK as i32);
+            modes_d.extend(2..RANK as i32);
+
+            let plan =
+                BlockSparsePlan::<f64>::prepare(&a, &modes_a, &b, &modes_b, &d, &modes_d).unwrap();
+            let mut scratch = vec![0.0; plan.scratch_len()];
+            let mut exec = Exec::serial();
+            let mut run = plan
+                .bind(exec.reborrow(), BlockSparseStorage::Caller(&mut scratch))
+                .unwrap();
+
+            // Beta-only replay (alpha = 0).
+            let mut cd = [3.0];
+            run.execute(0.0, &[2.0], &[5.0], 2.5, &mut cd).unwrap();
+            assert_eq!(cd, [7.5]);
+
+            // Strong zero (alpha = 0, beta = 0) must not read NaN.
+            let mut cd_nan = [f64::NAN];
+            run.execute(0.0, &[2.0], &[5.0], 0.0, &mut cd_nan).unwrap();
+            assert_eq!(cd_nan, [0.0]);
+
+            // Full contraction replay.
+            let mut cd_full = [10.0];
+            run.execute(2.0, &[3.0], &[4.0], 0.5, &mut cd_full).unwrap();
+            assert_eq!(cd_full, [29.0]);
+            drop(run);
+
+            // High-rank block with two non-unit modes (extent 2) in non-canonical
+            // order so pack_block and scatter_block also walk at high rank.
+            let mut ext_a = vec![1; RANK];
+            ext_a[0] = 2;
+            ext_a[1] = 2;
+            let mut ext_b = vec![1; RANK];
+            ext_b[0] = 2;
+            ext_b[1] = 2;
+            let mut ext_d = vec![1; RANK];
+            ext_d[0] = 2;
+            ext_d[1] = 2;
+            let a_packed = BlockSparseDesc::new(
+                ScalarKind::F64,
+                vec![1; RANK],
+                ext_a,
+                vec![0; RANK],
+                vec![0],
+                None,
+            )
+            .unwrap();
+            let b_direct = BlockSparseDesc::new(
+                ScalarKind::F64,
+                vec![1; RANK],
+                ext_b,
+                vec![0; RANK],
+                vec![0],
+                None,
+            )
+            .unwrap();
+            let mut d_strides = vec![4; RANK];
+            d_strides[0] = 2;
+            d_strides[1] = 4;
+            let d_staged = BlockSparseDesc::new(
+                ScalarKind::F64,
+                vec![1; RANK],
+                ext_d,
+                vec![0; RANK],
+                vec![0],
+                Some(d_strides),
+            )
+            .unwrap();
+            // Swap modes 0 and 1 on A so A must be packed; D has row stride 2 so D is staged.
+            let mut modes_a_swapped = modes_a;
+            modes_a_swapped.swap(0, 1);
+            let plan2 = BlockSparsePlan::<f64>::prepare(
+                &a_packed,
+                &modes_a_swapped,
+                &b_direct,
+                &modes_b,
+                &d_staged,
+                &modes_d,
+            )
+            .unwrap();
+            assert!(plan2.scratch_len() > 0);
+            let mut scratch2 = vec![0.0; plan2.scratch_len()];
+            let mut run2 = plan2
+                .bind(exec.reborrow(), BlockSparseStorage::Caller(&mut scratch2))
+                .unwrap();
+            // A stored (k, i) = [[1, 2], [3, 4]] -> A(i, k) = [[1, 3], [2, 4]]
+            // B stored (k, j) = [[1, 0], [0, 1]] (identity)
+            // D = A * B at strides [2, 4]: indices 0, 2, 4, 6 receive 1, 2, 3, 4.
+            let mut cd2 = vec![99.0; d_staged.required_len()];
+            run2.execute(
+                1.0,
+                &[1.0, 3.0, 2.0, 4.0],
+                &[1.0, 0.0, 0.0, 1.0],
+                0.0,
+                &mut cd2,
+            )
+            .unwrap();
+            assert_eq!(cd2[0], 1.0);
+            assert_eq!(cd2[2], 2.0);
+            assert_eq!(cd2[4], 3.0);
+            assert_eq!(cd2[6], 4.0);
+            // Untouched padding stays 99.0.
+            assert_eq!(cd2[1], 99.0);
+            assert_eq!(cd2[3], 99.0);
+            assert_eq!(cd2[5], 99.0);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
