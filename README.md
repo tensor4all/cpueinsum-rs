@@ -104,12 +104,14 @@ stored in the plan; execution never re-decides.
   `GroupedSummary` against offline-fitted `t4a-cost` rows (`RouteTableRow` /
   `ItemFit` / `ItemTime`) keyed by `(CpuClass, DType)`, at the optional
   `GroupedOptions::with_expected_width` hint (or the row's default width), and
-  picks the eligible route with the lowest predicted time (requiring any
-  non-`PerJob` route to beat `PerJob` by more than its `gain_margin`). With no
-  fitted row for the host class — the current state while
-  tensor4all/cpueinsum-benchmark#18 has no accepted corpus timings — `Auto`
-  keeps today's per-job behaviour (or batched strided runs when
-  `with_strided_runs(true)` is set).
+  picks the eligible route with the lowest predicted time, where a non-`PerJob`
+  route must beat `PerJob` by more than its `gain_margin`. The margins are
+  fitted to minimise measured routing regret. An explicit
+  `with_strided_runs(true)` wins over a row. With no row for the host class and
+  dtype, or at a width the row was not fitted at, `Auto` keeps the per-job
+  behaviour. Rows are shipped for one host class (i9-13900HX, 24 logical CPUs,
+  `f64` and `c64`, widths 1/4/8/32, timed on a shared host); the `f64` row
+  never selects `Fused`.
 - `GroupedExecution::PerJob` forces one child per job and plans no strided
   run. Use it to pin the legacy route, for example as a reference.
 - `GroupedExecution::StridedRuns` forces the batched strided-run route
@@ -136,8 +138,8 @@ sum is exact, they agree bit for bit; the unit tests in `grouped/tests.rs`
 check this for all four scalar types. On other inputs they agree to rounding.
 No route is claimed to be faster here; the
 [decision record](docs/worklogs/grouped-auto-route.md) explains the fitting
-workflow (`cpueinsum-replay` + `benchmarks/issue80/fit_routes.py`) and why no
-host row is shipped yet.
+workflow (`cpueinsum-replay` + `benchmarks/issue80/fit_routes.py`) and lists
+where `Auto` is more than 10% behind the best route.
 
 The shared-input overwrite/accumulation example lives in
 [`GroupedPlan`'s executable rustdoc](crates/cpueinsum/src/grouped.rs), checked

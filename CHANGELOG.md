@@ -10,6 +10,14 @@ release commits and their tags (`git tag -l 'cpueinsum-v*'`).
 
 ## [Unreleased]
 
+### Changed
+
+- `GroupedExecution::Auto`: the fitted `gain_margin`s of the shipped i9-13900HX
+  rows now minimise measured routing regret instead of equalling the median
+  timing error, so `Auto` leaves the per-job route for `Fused` less often
+  (never for `f64`) and takes strided runs more readily
+  (tensor4all/cpueinsum-rs#80).
+
 ### Fixed
 
 - Eliminate per-call block-traversal allocations in `BlockSparseRun::execute`

@@ -172,7 +172,8 @@ pub(crate) struct RouteEligibility {
 /// widths 1/4/8/32) is fitted from
 /// `benchmarks/issue80/exports/export-minisforum-w5.json` (campaign commit
 /// `98b470f28ef8fc064d6a00946a290c4111acb016`, corpus digest
-/// `7a791baf44a119d2`). See `docs/worklogs/grouped-auto-route.md` for the
+/// `7a791baf44a119d2`). The `gain_margin`s are fitted to minimise measured
+/// routing regret; an infinite margin means `Auto` never takes that route. See `docs/worklogs/grouped-auto-route.md` for the
 /// >10% regret tables and follow-up items.
 pub(crate) const FITTED_ROWS: &[RouteTableRow] = &[
     RouteTableRow {
@@ -215,7 +216,7 @@ pub(crate) const FITTED_ROWS: &[RouteTableRow] = &[
                 per_width_ns: 0.000,
                 slow: 0.0,
                 slow_per_width_ns: 0.0,
-                gain_margin: 0.2851,
+                gain_margin: 1.0000,
             },
             task_ns: 36.060,
             per_geometry_ns: 385.656,
@@ -229,7 +230,7 @@ pub(crate) const FITTED_ROWS: &[RouteTableRow] = &[
                 per_width_ns: 50.767,
                 slow: 0.0,
                 slow_per_width_ns: 0.0,
-                gain_margin: 0.3473,
+                gain_margin: 0.0200,
             },
             task_ns: 0.000,
             per_geometry_ns: 65.373,
@@ -276,7 +277,7 @@ pub(crate) const FITTED_ROWS: &[RouteTableRow] = &[
                 per_width_ns: 0.000,
                 slow: 0.0,
                 slow_per_width_ns: 0.0,
-                gain_margin: 0.2619,
+                gain_margin: f64::INFINITY,
             },
             task_ns: 46.195,
             per_geometry_ns: 437.474,
@@ -290,7 +291,7 @@ pub(crate) const FITTED_ROWS: &[RouteTableRow] = &[
                 per_width_ns: 272.292,
                 slow: 0.0,
                 slow_per_width_ns: 0.0,
-                gain_margin: 0.5460,
+                gain_margin: 0.0500,
             },
             task_ns: 1.098,
             per_geometry_ns: 100.000,
