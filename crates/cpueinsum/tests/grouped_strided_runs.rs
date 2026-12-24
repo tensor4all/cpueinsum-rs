@@ -11,8 +11,8 @@ use cpueinsum::t4a_desc::gemm::GemmRun;
 use cpueinsum::tcontract::api::Op;
 use cpueinsum::tcontract::PlanConfig;
 use cpueinsum::{
-    BatchPolicy, BatchStrategy, Error, Exec, GroupedError, GroupedGemmJob, GroupedOptions,
-    GroupedPlan, Scalar,
+    BatchPolicy, BatchStrategy, Error, Exec, GroupedError, GroupedExecution, GroupedGemmJob,
+    GroupedOptions, GroupedPlan, Scalar,
 };
 use num_complex::{Complex32, Complex64};
 use rand::seq::SliceRandom;
@@ -198,8 +198,9 @@ fn ints<T: Num>(len: usize, seed: usize) -> Vec<T> {
 /// results equal. Returns the number of batched runs.
 fn same_results<T: Num>(jobs: &[GroupedGemmJob], ops: [Op; 3]) -> usize {
     let config = PlanConfig::default();
-    let per_job =
-        GroupedPlan::<T>::new_with_options(jobs, ops, &config, GroupedOptions::default()).unwrap();
+    // Forced: on a host with a fitted route row, `Auto` may plan runs itself.
+    let pinned = GroupedOptions::default().with_execution(GroupedExecution::PerJob);
+    let per_job = GroupedPlan::<T>::new_with_options(jobs, ops, &config, pinned).unwrap();
     let runs = GroupedPlan::<T>::new_with_options(jobs, ops, &config, on()).unwrap();
     assert_eq!(per_job.strided_runs(), []);
     let lhs = ints::<T>(per_job.required_lhs_len(), 1);
