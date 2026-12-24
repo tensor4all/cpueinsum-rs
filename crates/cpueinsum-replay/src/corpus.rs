@@ -353,10 +353,16 @@ impl Call {
             } else {
                 best as f64 / total as f64
             },
-            run_coverage: (!self.runs.is_empty() && total > 0)
-                .then(|| work_in_runs as f64 / total as f64),
-            run_job_coverage: (!self.runs.is_empty() && !self.jobs.is_empty())
-                .then(|| in_runs as f64 / self.jobs.len() as f64),
+            run_coverage: if !self.runs.is_empty() && total > 0 {
+                Some(work_in_runs as f64 / total as f64)
+            } else {
+                None
+            },
+            run_job_coverage: if !self.runs.is_empty() && !self.jobs.is_empty() {
+                Some(in_runs as f64 / self.jobs.len() as f64)
+            } else {
+                None
+            },
             dominant,
         }
     }
