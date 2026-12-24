@@ -20,6 +20,7 @@ Example:
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import hashlib
 import json
 import math
@@ -32,6 +33,12 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 EXPECTED_FORMAT = "cpueinsum-replay-export/1"
 PER_JOB_ALIASES = ("per_job", "auto")
+# Candidate `gain_margin` values. The last entry means "never leave per_job".
+MARGIN_GRID = (
+    0.0, 0.02, 0.05, 0.1, 0.15, 0.2, 0.3, 0.4, 0.5, 0.7,
+    1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 10.0, 20.0, math.inf,
+)
+CV_FOLDS = 5
 
 
 @dataclass(frozen=True)
@@ -129,25 +136,164 @@ def select_route(
 ) -> str:
     """Exact mirror of `route_select::select_with_row` in Rust."""
     pj_ns = predict_ns(per_job, summary, width)
-    best_route = "per_job"
-    best_ns = pj_ns
-
-    if "fused" in available_routes:
-        f_ns = predict_ns(fused, summary, width)
-        if f_ns * (1.0 + max(0.0, fused.gain_margin)) < pj_ns and f_ns < best_ns:
-            best_ns = f_ns
-            best_route = "fused"
-
+    f_ns = predict_ns(fused, summary, width) if "fused" in available_routes else None
     # Strided-run eligibility follows whether replay timed the forced
     # `strided_runs` row (`"strided_runs" in available_routes`), matching
     # native preparation rather than capture `run_job_coverage` (which may be
     # 0/null when capture `runs` is empty even though native jobs form a run).
-    if "strided_runs" in available_routes and strided_runs is not None:
-        sr_ns = predict_ns(strided_runs, summary, width)
-        if sr_ns * (1.0 + max(0.0, strided_runs.gain_margin)) < pj_ns and sr_ns < best_ns:
+    sr_ns = (
+        predict_ns(strided_runs, summary, width)
+        if "strided_runs" in available_routes and strided_runs is not None
+        else None
+    )
+    return _choose(
+        pj_ns,
+        f_ns,
+        sr_ns,
+        fused.gain_margin,
+        strided_runs.gain_margin if strided_runs is not None else 0.0,
+    )
+
+
+def _choose(
+    pj_ns: float,
+    f_ns: Optional[float],
+    sr_ns: Optional[float],
+    fused_margin: float,
+    strided_margin: float,
+) -> str:
+    """Margin-gated choice among predicted times (`None`: route ineligible)."""
+    best_route = "per_job"
+    best_ns = pj_ns
+
+    if f_ns is not None:
+        if f_ns * (1.0 + max(0.0, fused_margin)) < pj_ns and f_ns < best_ns:
+            best_ns = f_ns
+            best_route = "fused"
+
+    if sr_ns is not None:
+        if sr_ns * (1.0 + max(0.0, strided_margin)) < pj_ns and sr_ns < best_ns:
             best_route = "strided_runs"
 
     return best_route
+
+
+Calls = Dict[Tuple[str, int], Dict[str, float]]
+Fits = Tuple[RouteFitParams, RouteFitParams, Optional[RouteFitParams]]
+
+
+def tune_margins(
+    fits: Fits,
+    calls: Calls,
+    summaries: Dict[str, CallSummary],
+) -> Fits:
+    """Pick the fused/strided `gain_margin` pair that minimises mean regret.
+
+    The route timing parameters are fitted to predict time, not to rank routes,
+    so the margin is fitted separately on the quantity Auto is judged by: the
+    chosen route's measured time over the best measured route's. Ties keep the
+    larger margins, that is, stay closer to the per-job baseline.
+    """
+    per_job, fused, strided = fits
+    cases = []
+    for (cid, width), rmap in sorted(calls.items()):
+        if "per_job" not in rmap or len(rmap) < 2:
+            continue
+        summary = summaries[cid]
+        cases.append(
+            (
+                rmap,
+                min(rmap.values()),
+                predict_ns(per_job, summary, width),
+                predict_ns(fused, summary, width) if "fused" in rmap else None,
+                predict_ns(strided, summary, width)
+                if "strided_runs" in rmap and strided is not None
+                else None,
+            )
+        )
+    if not cases:
+        return fits
+
+    best = None
+    for fused_margin in reversed(MARGIN_GRID):
+        for strided_margin in reversed(MARGIN_GRID) if strided is not None else (0.0,):
+            total = sum(
+                rmap[_choose(pj, f, sr, fused_margin, strided_margin)] / fastest
+                for rmap, fastest, pj, f, sr in cases
+            )
+            if best is None or total < best[0] - 1e-9:
+                best = (total, fused_margin, strided_margin)
+    _, fused_margin, strided_margin = best
+    return (
+        per_job,
+        dataclasses.replace(fused, gain_margin=fused_margin),
+        None if strided is None else dataclasses.replace(strided, gain_margin=strided_margin),
+    )
+
+
+def fit_routes(calls: Calls, summaries: Dict[str, CallSummary]) -> Fits:
+    """Fit every route's timing parameters, then the gain margins."""
+    samples = {
+        route: [
+            (summaries[cid], width, rmap[route])
+            for (cid, width), rmap in sorted(calls.items())
+            if route in rmap
+        ]
+        for route in ("per_job", "fused", "strided_runs")
+    }
+    fits = (
+        _fit_route_params(samples["per_job"], is_fused=False),
+        _fit_route_params(samples["fused"], is_fused=True),
+        _fit_route_params(samples["strided_runs"], is_fused=False)
+        if samples["strided_runs"]
+        else None,
+    )
+    return tune_margins(fits, calls, summaries)
+
+
+def regrets_of(fits: Fits, calls: Calls, summaries: Dict[str, CallSummary]) -> List[float]:
+    """Auto's regret on every call with `per_job` and at least one other route."""
+    out = []
+    for (cid, width), rmap in sorted(calls.items()):
+        if "per_job" not in rmap or len(rmap) < 2:
+            continue
+        chosen = select_route(*fits, summaries[cid], width, list(rmap.keys()))
+        out.append(rmap[chosen] / min(rmap.values()) - 1.0)
+    return out
+
+
+def held_out_regrets(
+    calls: Calls, summaries: Dict[str, CallSummary], folds: int = CV_FOLDS
+) -> List[float]:
+    """Regret of fits evaluated on calls they were not fitted on.
+
+    Folds split by call id, so one call's widths are never on both sides.
+    """
+    ids = sorted({cid for cid, _ in calls})
+    out: List[float] = []
+    for fold in range(folds):
+        held = set(ids[fold::folds])
+        train = {k: v for k, v in calls.items() if k[0] not in held}
+        test = {k: v for k, v in calls.items() if k[0] in held}
+        if not test or not all(
+            any(route in rmap for rmap in train.values()) for route in ("per_job", "fused")
+        ):
+            continue
+        out.extend(regrets_of(fit_routes(train, summaries), test, summaries))
+    return sorted(out)
+
+
+def regret_line(label: str, regrets: Sequence[float]) -> str:
+    """One-line summary of a sorted regret distribution."""
+    mean = statistics.fmean(regrets) if regrets else 0.0
+    return (
+        f"{label}: p50={quantile(regrets, 0.50):.4f} "
+        f"p90={quantile(regrets, 0.90):.4f} "
+        f"p95={quantile(regrets, 0.95):.4f} "
+        f"max={quantile(regrets, 1.00):.4f} "
+        f"mean={mean:.4f} "
+        f"over_10pct={sum(r > 0.10 for r in regrets)}/{len(regrets)}"
+    )
 
 
 def _fit_route_params(
@@ -358,6 +504,10 @@ def quantile(sorted_vals: Sequence[float], q: float) -> float:
     return sorted_vals[idx]
 
 
+def _rust_margin(margin: float) -> str:
+    return "f64::INFINITY" if math.isinf(margin) else f"{margin:.4f}"
+
+
 def format_route_fit(name: str, p: RouteFitParams, indent: str = "        ") -> str:
     return (
         f"{indent}{name}: RouteFit {{\n"
@@ -368,7 +518,7 @@ def format_route_fit(name: str, p: RouteFitParams, indent: str = "        ") -> 
         f"{indent}        per_width_ns: {p.per_width_ns:.3f},\n"
         f"{indent}        slow: 0.0,\n"
         f"{indent}        slow_per_width_ns: 0.0,\n"
-        f"{indent}        gain_margin: {p.gain_margin:.4f},\n"
+        f"{indent}        gain_margin: {_rust_margin(p.gain_margin)},\n"
         f"{indent}    }},\n"
         f"{indent}    task_ns: {p.task_ns:.3f},\n"
         f"{indent}    per_geometry_ns: {p.per_geometry_ns:.3f},\n"
@@ -475,9 +625,7 @@ def main(argv: Sequence[str]) -> int:
             )
             continue
 
-        pj_fit = _fit_route_params(per_job_samples, is_fused=False)
-        fused_fit = _fit_route_params(fused_samples, is_fused=True)
-        sr_fit = _fit_route_params(strided_samples, is_fused=False) if strided_samples else None
+        pj_fit, fused_fit, sr_fit = fit_routes(by_call_width, summaries)
 
         regrets: List[float] = []
         over_10pct: List[Tuple[str, int, str, str, float, float, float, str]] = []
@@ -504,13 +652,14 @@ def main(argv: Sequence[str]) -> int:
 
         regrets.sort()
         print(f"=== host={host} dtype={dtype} calls={len(regrets)} ===")
-        print(
-            f"regret: p50={quantile(regrets, 0.50):.4f} "
-            f"p90={quantile(regrets, 0.90):.4f} "
-            f"p95={quantile(regrets, 0.95):.4f} "
-            f"max={quantile(regrets, 1.00):.4f} "
-            f"over_10pct={len(over_10pct)}"
+        print(regret_line("regret", regrets))
+        print(regret_line(f"held-out ({CV_FOLDS}-fold)", held_out_regrets(by_call_width, summaries)))
+        per_job_only = sorted(
+            rmap["per_job"] / min(rmap.values()) - 1.0
+            for rmap in by_call_width.values()
+            if "per_job" in rmap and len(rmap) >= 2
         )
+        print(regret_line("always per_job", per_job_only))
         for cid, w, chosen, best_r, auto_ns, best_ns, reg, eligible in over_10pct:
             print(
                 f"  >10%: call={cid} w={w} auto={chosen}({auto_ns:.1f}ns) "

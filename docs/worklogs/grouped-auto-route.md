@@ -55,7 +55,11 @@ kernel-route selection.
    ```
 3. Fit the `t4a-cost` rows, inspect the regret distribution and any call with
    >10% regret against the best fixed route, and emit the Rust `RouteTableRow`
-   entries with provenance:
+   entries with provenance. The fitter first fits each route's timing parameters
+   in log-error, then picks the `fused` / `strided_runs` `gain_margin` pair that
+   minimises mean regret (ties keep the larger margin; `f64::INFINITY` means the
+   route is never taken). It prints the in-sample regret, the 5-fold held-out
+   regret (folds split by call id) and the regret of always using `per_job`:
    ```sh
    python3 benchmarks/issue80/fit_routes.py \
        --vendor <vendor_id> --family <family> --model <model> --cpus <cpus> \
@@ -173,7 +177,7 @@ pub(crate) const FITTED_ROWS: &[RouteTableRow] = &[
                 per_width_ns: 0.000,
                 slow: 0.0,
                 slow_per_width_ns: 0.0,
-                gain_margin: 0.2851,
+                gain_margin: 1.0000,
             },
             task_ns: 36.060,
             per_geometry_ns: 385.656,
@@ -187,7 +191,7 @@ pub(crate) const FITTED_ROWS: &[RouteTableRow] = &[
                 per_width_ns: 50.767,
                 slow: 0.0,
                 slow_per_width_ns: 0.0,
-                gain_margin: 0.3473,
+                gain_margin: 0.0200,
             },
             task_ns: 0.000,
             per_geometry_ns: 65.373,
@@ -234,7 +238,7 @@ pub(crate) const FITTED_ROWS: &[RouteTableRow] = &[
                 per_width_ns: 0.000,
                 slow: 0.0,
                 slow_per_width_ns: 0.0,
-                gain_margin: 0.2619,
+                gain_margin: f64::INFINITY,
             },
             task_ns: 46.195,
             per_geometry_ns: 437.474,
@@ -248,7 +252,7 @@ pub(crate) const FITTED_ROWS: &[RouteTableRow] = &[
                 per_width_ns: 272.292,
                 slow: 0.0,
                 slow_per_width_ns: 0.0,
-                gain_margin: 0.5460,
+                gain_margin: 0.0500,
             },
             task_ns: 1.098,
             per_geometry_ns: 100.000,
@@ -297,11 +301,48 @@ high-width regret follow-up open:
    the row was actually fitted at (`&[1, 4, 8, 32]` for `minisforum`),
    keeping legacy behaviour (and dropping `fused_batch` in
    `prepare_jobs_with`) at any other width.
-3. **Open follow-up — High-width (>10%) regret outliers:**
-   `RouteFit::predict_ns` models `per_job` with `tasks = job_count` (no
-   intra-job parallelism), whereas `BatchStrategy::Auto` uses work-weighted
-   lanes inside large jobs. Exclusive `evo2` measurements and a follow-up
-   modelling `per_job` intra-job parallelism remain open.
+3. **Open follow-up — model shape:** `RouteFit::predict_ns` models `per_job`
+   with `tasks = job_count` (no intra-job parallelism), whereas
+   `BatchStrategy::Auto` uses work-weighted lanes inside large jobs, and its
+   fused model has no fitted width overhead (`per_width_ns = 0`). The margin fit
+   below limits the damage but does not repair either; exclusive `evo2`
+   measurements are also still open.
+
+## Regret-fitted gain margins
+
+Until 2026-12-24 each route's `gain_margin` was its median relative timing
+error. On the same export that made `Auto` worse than never leaving `per_job`,
+so the margins are now fitted on regret. Only the margins changed; the timing
+parameters are identical.
+
+Regret is `Auto measured / best measured fixed route - 1` per (call, width).
+
+| dtype | selection | p90 | p95 | max | mean | >10% |
+|---|---|---:|---:|---:|---:|---:|
+| `float64` | previous margins (in-sample) | 0.1355 | 0.6655 | 2.6569 | 0.0902 | 53/442 |
+| `float64` | previous method, 5-fold held-out | 0.1553 | 0.9085 | 2.6569 | 0.1202 | 60/442 |
+| `float64` | regret-fitted (in-sample) | 0.0176 | 0.1073 | 0.7900 | 0.0138 | 23/442 |
+| `float64` | regret-fitted, 5-fold held-out | 0.0176 | 0.1073 | 0.7900 | 0.0138 | 23/442 |
+| `float64` | always `per_job` | 0.0236 | 0.1292 | 0.7900 | 0.0156 | 28/442 |
+| `complex128` | previous margins (in-sample) | 0.0540 | 0.2816 | 3.9807 | 0.0837 | 18/311 |
+| `complex128` | previous method, 5-fold held-out | 0.0628 | 0.3847 | 3.8966 | 0.0818 | 21/311 |
+| `complex128` | regret-fitted (in-sample) | 0.0033 | 0.0193 | 1.7350 | 0.0278 | 8/311 |
+| `complex128` | regret-fitted, 5-fold held-out | 0.0097 | 0.0886 | 2.3722 | 0.0457 | 12/311 |
+| `complex128` | always `per_job` | 0.0515 | 0.1075 | 2.3722 | 0.0530 | 17/311 |
+
+Limits of these numbers:
+
+- They are computed offline from the recorded per-route timings; no new timing
+  was taken, and the timings come from a shared host without an A/A gate.
+- For `float64` the fused margin is infinite, so `Auto` never selects `Fused`
+  there, including the calls where `Fused` is measured fastest (listed below).
+  `Fused` can still be forced.
+- Held-out calls come from the same captures as the training calls and can
+  share shapes with them, so the held-out rows are not evidence about other
+  workloads.
+- One margin per dtype serves all widths. One row per width was tried offline
+  and gave 25 (`float64`) and 10 (`complex128`) held-out calls over 10%, against
+  23 and 12, and needs selector changes, so it was not adopted.
 
 ## >10% regret list (Auto vs. best fixed route)
 
@@ -319,88 +360,48 @@ evaluation.
 
 ### `float64` (`DType::F64`)
 
-Evaluated across 442 `(call, width)` pairs: `p50=0.0000 p90=0.1355 p95=0.6655 max=2.6569 over_10pct=53`.
+Evaluated across 442 `(call, width)` pairs: `p50=0.0000 p90=0.0176 p95=0.1073 max=0.7900 mean=0.0138 over_10pct=23/442`.
 
 | width | call | Auto route | Auto ns | best fixed route | best ns | regret | eligible forced routes |
 |---:|---|---|---:|---|---:|---:|---|
-| 32 | `itebd-heff-c853d94f-t96-x86_64:r003` | `fused` | 19965.0ns | `per_job` | 12275.8ns | 62.6% | `fused,strided_runs` |
-| 32 | `itebd-heff-c853d94f-t96-x86_64:r006` | `fused` | 19022.8ns | `per_job` | 11421.4ns | 66.6% | `fused,strided_runs` |
-| 32 | `itebd-heff-c853d94f-t96-x86_64:r012` | `fused` | 220394.8ns | `per_job` | 118624.6ns | 85.8% | `fused,strided_runs` |
-| 32 | `itebd-heff-c853d94f-t96-x86_64:r013` | `fused` | 201316.2ns | `per_job` | 127410.4ns | 58.0% | `fused,strided_runs` |
-| 32 | `itebd-heff-c853d94f-t96-x86_64:r014` | `fused` | 865054.5ns | `per_job` | 280804.5ns | 208.1% | `fused,strided_runs` |
-| 32 | `itebd-heff-c853d94f-t96-x86_64:r015` | `fused` | 130691.0ns | `per_job` | 51860.4ns | 152.0% | `fused,strided_runs` |
-| 32 | `itebd-heff-c853d94f-t96-x86_64:r016` | `fused` | 131502.0ns | `per_job` | 51400.9ns | 155.8% | `fused,strided_runs` |
-| 32 | `itebd-heff-c853d94f-t96-x86_64:r017` | `fused` | 786985.0ns | `per_job` | 277353.0ns | 183.7% | `fused,strided_runs` |
-| 32 | `itebd-heff-c853d94f-t96-x86_64:r022` | `fused` | 318917.2ns | `per_job` | 145410.7ns | 119.3% | `fused,strided_runs` |
-| 32 | `itebd-heff-c853d94f-t96-x86_64:r024` | `fused` | 8345214.0ns | `strided_runs` | 4220485.0ns | 97.7% | `fused,strided_runs` |
-| 32 | `itebd-heff-c853d94f-t96-x86_64:r025` | `fused` | 12302963.0ns | `per_job` | 6446508.0ns | 90.8% | `fused,strided_runs` |
-| 32 | `itebd-heff-c853d94f-t96-x86_64:r028` | `fused` | 14637576.0ns | `per_job` | 8596678.0ns | 70.3% | `fused,strided_runs` |
-| 32 | `itebd-heff-c853d94f-t96-x86_64:r107` | `fused` | 25165.9ns | `per_job` | 13733.8ns | 83.2% | `fused` |
-| 32 | `itebd-heff-c853d94f-t96-x86_64:r108` | `fused` | 20837.3ns | `per_job` | 11917.2ns | 74.9% | `fused` |
-| 32 | `itebd-heff-c853d94f-t96-x86_64:r112` | `fused` | 55321.8ns | `per_job` | 17295.8ns | 219.9% | `fused` |
-| 32 | `itebd-heff-c853d94f-t96-x86_64:r149` | `fused` | 51421.8ns | `per_job` | 17085.6ns | 201.0% | `fused` |
-| 32 | `itebd-heff-c853d94f-t96-x86_64:r201` | `fused` | 421698.5ns | `per_job` | 159087.0ns | 165.1% | `fused` |
-| 32 | `itebd-heff-c853d94f-t96-x86_64:r202` | `fused` | 350239.0ns | `per_job` | 198023.2ns | 76.9% | `fused` |
-| 32 | `itebd-heff-c853d94f-t96-x86_64:r207` | `fused` | 1217368.0ns | `per_job` | 618714.0ns | 96.8% | `fused` |
-| 32 | `itebd-heff-c853d94f-t96-x86_64:r210` | `fused` | 170031.7ns | `per_job` | 105155.5ns | 61.7% | `fused` |
-| 32 | `itebd-heff-c853d94f-t96-x86_64:r212` | `fused` | 170257.0ns | `per_job` | 104113.7ns | 63.5% | `fused` |
-| 32 | `itebd-heff-c853d94f-t96-x86_64:r213` | `fused` | 1006902.0ns | `per_job` | 633220.5ns | 59.0% | `fused` |
+| 32 | `itebd-heff-c853d94f-t96-x86_64:r024` | `per_job` | 5330189.0ns | `strided_runs` | 4220485.0ns | 26.3% | `fused,strided_runs` |
+| 32 | `itebd-heff-c853d94f-t96-x86_64:r026` | `per_job` | 1558238.0ns | `fused` | 1279901.0ns | 21.7% | `fused,strided_runs` |
+| 32 | `itebd-heff-c853d94f-t96-x86_64:r027` | `per_job` | 1549520.0ns | `fused` | 1288472.0ns | 20.3% | `fused,strided_runs` |
 | 8 | `itebd-heff-c96fb0c9-t4-x86_64:r004` | `per_job` | 21240.9ns | `fused` | 17600.1ns | 20.7% | `fused,strided_runs` |
 | 8 | `itebd-heff-c96fb0c9-t4-x86_64:r005` | `per_job` | 20436.4ns | `fused` | 17419.2ns | 17.3% | `fused,strided_runs` |
-| 8 | `itebd-heff-c96fb0c9-t4-x86_64:r025` | `fused` | 10028729.0ns | `per_job` | 7823460.0ns | 28.2% | `fused,strided_runs` |
 | 8 | `itebd-heff-c96fb0c9-t4-x86_64:r026` | `per_job` | 3626651.0ns | `fused` | 2026035.0ns | 79.0% | `fused,strided_runs` |
 | 4 | `itebd-heff-c96fb0c9-t4-x86_64:r027` | `per_job` | 2567004.0ns | `strided_runs` | 2318265.0ns | 10.7% | `fused,strided_runs` |
 | 8 | `itebd-heff-c96fb0c9-t4-x86_64:r027` | `per_job` | 3433978.0ns | `fused` | 2313650.0ns | 48.4% | `fused,strided_runs` |
 | 4 | `itebd-heff-c96fb0c9-t4-x86_64:r108` | `per_job` | 1101.2ns | `strided_runs` | 989.1ns | 11.3% | `fused,strided_runs` |
 | 8 | `itebd-heff-c96fb0c9-t4-x86_64:r108` | `per_job` | 1098.1ns | `strided_runs` | 978.6ns | 12.2% | `fused,strided_runs` |
-| 1 | `itebd-heff-c96fb0c9-t4-x86_64:r111` | `per_job` | 1098.4ns | `strided_runs` | 974.8ns | 12.7% | `fused,strided_runs` |
 | 4 | `itebd-heff-c96fb0c9-t4-x86_64:r111` | `per_job` | 1107.3ns | `strided_runs` | 975.2ns | 13.5% | `fused,strided_runs` |
 | 8 | `itebd-heff-c96fb0c9-t4-x86_64:r111` | `per_job` | 1103.5ns | `strided_runs` | 976.5ns | 13.0% | `fused,strided_runs` |
 | 8 | `itebd-heff-c96fb0c9-t4-x86_64:r114` | `per_job` | 40309.2ns | `fused` | 28702.8ns | 40.4% | `fused` |
-| 1 | `itebd-heff-c96fb0c9-t4-x86_64:r115` | `per_job` | 1097.8ns | `strided_runs` | 971.8ns | 13.0% | `fused,strided_runs` |
 | 4 | `itebd-heff-c96fb0c9-t4-x86_64:r115` | `per_job` | 1099.0ns | `strided_runs` | 978.1ns | 12.4% | `fused,strided_runs` |
 | 8 | `itebd-heff-c96fb0c9-t4-x86_64:r115` | `per_job` | 1101.9ns | `strided_runs` | 975.8ns | 12.9% | `fused,strided_runs` |
 | 8 | `itebd-heff-c96fb0c9-t4-x86_64:r118` | `per_job` | 39715.5ns | `fused` | 28185.1ns | 40.9% | `fused` |
-| 8 | `itebd-heff-c96fb0c9-t4-x86_64:r140` | `fused` | 417829.7ns | `per_job` | 125315.0ns | 233.4% | `fused` |
-| 8 | `itebd-heff-c96fb0c9-t4-x86_64:r143` | `fused` | 736472.5ns | `per_job` | 275884.8ns | 166.9% | `fused` |
-| 1 | `itebd-heff-c96fb0c9-t4-x86_64:r144` | `per_job` | 863.5ns | `strided_runs` | 746.8ns | 15.6% | `fused,strided_runs` |
 | 4 | `itebd-heff-c96fb0c9-t4-x86_64:r144` | `per_job` | 867.5ns | `strided_runs` | 751.1ns | 15.5% | `fused,strided_runs` |
 | 8 | `itebd-heff-c96fb0c9-t4-x86_64:r144` | `per_job` | 866.2ns | `strided_runs` | 751.0ns | 15.4% | `fused,strided_runs` |
-| 1 | `itebd-heff-c96fb0c9-t4-x86_64:r148` | `per_job` | 861.9ns | `strided_runs` | 747.4ns | 15.3% | `fused,strided_runs` |
 | 4 | `itebd-heff-c96fb0c9-t4-x86_64:r148` | `per_job` | 867.7ns | `strided_runs` | 754.3ns | 15.0% | `fused,strided_runs` |
 | 8 | `itebd-heff-c96fb0c9-t4-x86_64:r148` | `per_job` | 875.5ns | `strided_runs` | 749.5ns | 16.8% | `fused,strided_runs` |
-| 8 | `itebd-heff-c96fb0c9-t4-x86_64:r152` | `fused` | 204488.8ns | `per_job` | 101113.3ns | 102.2% | `fused` |
-| 1 | `itebd-heff-c96fb0c9-t4-x86_64:r153` | `per_job` | 864.2ns | `strided_runs` | 748.1ns | 15.5% | `fused,strided_runs` |
 | 4 | `itebd-heff-c96fb0c9-t4-x86_64:r153` | `per_job` | 867.3ns | `strided_runs` | 750.3ns | 15.6% | `fused,strided_runs` |
 | 8 | `itebd-heff-c96fb0c9-t4-x86_64:r153` | `per_job` | 896.5ns | `strided_runs` | 751.1ns | 19.4% | `fused,strided_runs` |
-| 8 | `itebd-heff-c96fb0c9-t4-x86_64:r157` | `fused` | 203007.8ns | `per_job` | 101940.2ns | 99.1% | `fused` |
 | 1 | `itebd-heff-c96fb0c9-t4-x86_64:r158` | `per_job` | 2647764.0ns | `fused` | 2324573.0ns | 13.9% | `fused` |
-| 8 | `itebd-heff-c96fb0c9-t4-x86_64:r158` | `fused` | 1012143.0ns | `per_job` | 276780.0ns | 265.7% | `fused` |
 
 ### `complex128` (`DType::C64`)
 
-Evaluated across 311 `(call, width)` pairs: `p50=0.0000 p90=0.0540 p95=0.2816 max=3.9807 over_10pct=18`.
+Evaluated across 311 `(call, width)` pairs: `p50=0.0000 p90=0.0033 p95=0.0193 max=1.7350 mean=0.0278 over_10pct=8/311`.
 
 | width | call | Auto route | Auto ns | best fixed route | best ns | regret | eligible forced routes |
 |---:|---|---|---:|---|---:|---:|---|
-| 32 | `itebd-heff-c853d94f-t96-x86_64:r008` | `fused` | 67080.5ns | `per_job` | 13468.0ns | 398.1% | `fused,strided_runs` |
-| 32 | `itebd-heff-c853d94f-t96-x86_64:r009` | `fused` | 67153.1ns | `per_job` | 13714.3ns | 389.7% | `fused,strided_runs` |
 | 32 | `itebd-heff-c853d94f-t96-x86_64:r018` | `fused` | 2193090.0ns | `per_job` | 962641.0ns | 127.8% | `fused,strided_runs` |
 | 32 | `itebd-heff-c853d94f-t96-x86_64:r021` | `fused` | 1304739.0ns | `per_job` | 983314.0ns | 32.7% | `fused,strided_runs` |
 | 32 | `itebd-heff-c853d94f-t96-x86_64:r176` | `fused` | 85434.9ns | `per_job` | 33232.4ns | 157.1% | `fused` |
 | 32 | `itebd-heff-c853d94f-t96-x86_64:r189` | `fused` | 83777.6ns | `per_job` | 32968.5ns | 154.1% | `fused` |
-| 32 | `itebd-heff-c853d94f-t96-x86_64:r216` | `fused` | 76019.3ns | `per_job` | 21555.1ns | 252.7% | `fused` |
 | 32 | `itebd-heff-c853d94f-t96-x86_64:r217` | `fused` | 79445.7ns | `per_job` | 29047.4ns | 173.5% | `fused` |
 | 32 | `itebd-heff-c853d94f-t96-x86_64:r224` | `fused` | 2127094.0ns | `per_job` | 1726412.0ns | 23.2% | `fused` |
-| 8 | `itebd-heff-c96fb0c9-t4-x86_64:r123` | `fused` | 167829.2ns | `per_job` | 66310.3ns | 153.1% | `fused` |
-| 8 | `itebd-heff-c96fb0c9-t4-x86_64:r135` | `fused` | 197319.5ns | `per_job` | 67502.9ns | 192.3% | `fused` |
-| 8 | `itebd-heff-c96fb0c9-t4-x86_64:r160` | `fused` | 1558426.0ns | `per_job` | 1215979.0ns | 28.2% | `fused` |
-| 1 | `itebd-heff-c96fb0c9-t4-x86_64:r161` | `per_job` | 1132.9ns | `strided_runs` | 1029.7ns | 10.0% | `fused,strided_runs` |
 | 4 | `itebd-heff-c96fb0c9-t4-x86_64:r169` | `per_job` | 1311628.0ns | `fused` | 787294.0ns | 66.6% | `fused` |
-| 8 | `itebd-heff-c96fb0c9-t4-x86_64:r169` | `fused` | 408019.7ns | `per_job` | 219136.6ns | 86.2% | `fused` |
 | 4 | `itebd-heff-c96fb0c9-t4-x86_64:r174` | `per_job` | 1308591.0ns | `fused` | 783777.0ns | 67.0% | `fused` |
-| 8 | `itebd-heff-c96fb0c9-t4-x86_64:r174` | `fused` | 408050.0ns | `per_job` | 218727.6ns | 86.6% | `fused` |
-| 8 | `itebd-heff-c96fb0c9-t4-x86_64:r175` | `fused` | 2110606.0ns | `per_job` | 1290158.0ns | 63.6% | `fused` |
 
 ## History of earlier campaigns
 

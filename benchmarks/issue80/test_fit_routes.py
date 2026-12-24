@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fit_routes
@@ -59,6 +60,47 @@ class FitRoutesEligibilityTests(unittest.TestCase):
             pj, fused, sr, summary, width=1, available_routes=["per_job", "fused"]
         )
         self.assertEqual(chosen_no_sr, "per_job")
+
+    def test_tuned_margin_keeps_per_job_when_the_model_ranks_routes_wrongly(self) -> None:
+        # The fused model predicts a win on both calls (a large one on
+        # `small_gain`, a 1% one on `big_gain`). The margin is chosen on the
+        # measured times, not on those predictions.
+        def summary(call_id: str, work: int) -> fit_routes.CallSummary:
+            return fit_routes.CallSummary(
+                call_id=call_id,
+                dtype="float64",
+                multiplicity=1,
+                job_count=1,
+                distinct_geometries=1,
+                job_work=(work,),
+                total_work=work,
+                largest_job_work_share=1.0,
+                run_coverage=0.0,
+            )
+
+        summaries = {"small_gain": summary("small_gain", 100), "big_gain": summary("big_gain", 10000)}
+        fits = (_fit(fixed_ns=100.0, muladds_per_ns=1.0), _fit(fixed_ns=1.0, muladds_per_ns=1.0), None)
+        calls = {
+            ("small_gain", 1): {"per_job": 200.0, "fused": 300.0},
+            ("big_gain", 1): {"per_job": 10100.0, "fused": 9000.0},
+        }
+        # Predicted per_job / fused: 200/101 and 10100/10001. Here the large
+        # predicted gain is a measured loss that outweighs the other call's
+        # measured gain, and no margin separates them that way round.
+        tuned = fit_routes.tune_margins(fits, calls, summaries)
+        self.assertEqual(tuned[1].gain_margin, float("inf"))
+        self.assertEqual(
+            sum(fit_routes.regrets_of(tuned, calls, summaries)), 10100.0 / 9000.0 - 1.0
+        )
+
+        # Swap which gain is real: the large predicted gain is measured, the small one is not,
+        # and the margin separates the two calls.
+        calls = {
+            ("small_gain", 1): {"per_job": 200.0, "fused": 100.0},
+            ("big_gain", 1): {"per_job": 5000.0, "fused": 10100.0},
+        }
+        tuned = fit_routes.tune_margins(fits, calls, summaries)
+        self.assertEqual(fit_routes.regrets_of(tuned, calls, summaries), [0.0, 0.0])
 
     def test_end_to_end_regret_not_underreported_when_capture_runs_empty(self) -> None:
         # Build an export where capture `run_job_coverage` is null on every call,
@@ -286,7 +328,10 @@ class FitRoutesEligibilityTests(unittest.TestCase):
             export_path = Path(tmpdir) / "export.json"
             export_path.write_text(json.dumps(doc), encoding="utf-8")
             buf = io.StringIO()
-            with contextlib.redirect_stdout(buf):
+            # Margin tuning would learn to avoid both losing routes; this test
+            # is about eligibility, so keep the timing fit's margins.
+            untuned = mock.patch.object(fit_routes, "tune_margins", lambda fits, *_: fits)
+            with untuned, contextlib.redirect_stdout(buf):
                 rc = fit_routes.main(
                     [
                         "--vendor",
